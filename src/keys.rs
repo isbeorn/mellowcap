@@ -81,9 +81,14 @@ pub fn register_hotkey() {
 fn send(bit: usize, action: usize) -> bool {
     let Some(hwnd) = controller(bit) else { return false };
     unsafe {
-        // Keeps Start from opening when the Win key is released. It also makes this process
-        // the source of the last input, so it may pass on the right to take the foreground.
-        win::send_dummy_key();
+        // Makes this process the source of the last input, so it may pass on the right to take
+        // the foreground. The key also keeps Start from opening when the Win key is released.
+        // Print Screen doesn't need that, and many apps close their tooltip at any key.
+        if bit == PRINT_KEY {
+            win::send_empty_mouse_event();
+        } else {
+            win::send_dummy_key();
+        }
         let mut pid = 0;
         GetWindowThreadProcessId(hwnd, Some(&mut pid));
         let _ = AllowSetForegroundWindow(pid);

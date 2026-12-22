@@ -138,6 +138,12 @@ pub fn send_dummy_key() {
     unsafe { SendInput(&[key(KEYBD_EVENT_FLAGS(0)), key(KEYEVENTF_KEYUP)], size_of::<INPUT>() as i32) };
 }
 
+/// Makes us the source of the last input like `send_dummy_key`, but no app notices it.
+pub fn send_empty_mouse_event() {
+    let input = INPUT { r#type: INPUT_MOUSE, ..Default::default() };
+    unsafe { SendInput(&[input], size_of::<INPUT>() as i32) };
+}
+
 pub fn take_foreground(hwnd: HWND) {
     unsafe {
         if !SetForegroundWindow(hwnd).as_bool() || GetForegroundWindow() != hwnd {
