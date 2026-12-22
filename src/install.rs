@@ -138,8 +138,10 @@ pub fn install() -> Result<PathBuf> {
     Ok(target)
 }
 
-/// Removes everything `install` created. Settings, screenshots and recordings stay.
+/// Removes everything `install` created, and the helper. Settings, screenshots and recordings
+/// stay.
 pub fn uninstall() -> Result<()> {
+    crate::helper::remove()?;
     stop_running();
     let _ = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, &HSTRING::from(RUN), w!("Mellowcap")) };
     remove_tree(UNINSTALL);

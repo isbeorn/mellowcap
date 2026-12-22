@@ -6,6 +6,7 @@ use crate::editor::{Content, Editor};
 use crate::gpu::Gpu;
 use crate::hud::Hud;
 use crate::image::Image;
+use crate::keys::{self, WM_SHORTCUT};
 use crate::overlay::{self, MarkupAction, Mode, Outcome, Overlay, RecordRequest, Shape};
 use crate::settings::{self, Settings, tr};
 use crate::shell::{self, ClipImage};
@@ -13,18 +14,16 @@ use crate::win::{self, CONTROLLER_CLASS, Create, Handler};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering::*};
+use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Dwm::DwmFlush;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::*;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::*;
 
 const WM_RUN: u32 = WM_APP + 1;
-const WM_SHORTCUT: u32 = WM_APP + 2;
 const WM_TRAY: u32 = WM_APP + 3;
 const TIMER_DELAY: usize = 1;
 const TIMER_TRIM: usize = 2;
@@ -219,7 +218,12 @@ pub fn run(command: Command) -> Result<()> {
     CONTROLLER.store(hwnd.0 as isize, Release);
     APP.with(|a| *a.borrow_mut() = Some(app.clone()));
     app.refresh_shortcuts();
-    std::thread::spawn(keyboard_thread);
+    std::thread::spawn(|| {
+        keys::register_hotkey();
+        if let Err(e) = keys::listen() {
+            crate::log!("keyboard hook failed: {e}");
+        }
+    });
     app.tray(NIM_ADD);
     if let Err(e) = crate::install::register_identity() {
         crate::log!("identity registration failed: {e}");
@@ -534,12 +538,7 @@ impl App {
 
     fn refresh_shortcuts(&self) {
         let s = self.settings.borrow();
-        TAKE_OVER.store(s.take_over_shortcuts, Relaxed);
-        PRINT_KEY.store(s.print_key && settings::windows_print_key_enabled(), Relaxed);
-        let thread = KEYBOARD_THREAD.load(Relaxed);
-        if thread != 0 {
-            let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) };
-        }
+        keys::enable(self.hwnd(), s.take_over_shortcuts, s.print_key && settings::windows_print_key_enabled());
     }
 
     fn tray(&self, action: NOTIFY_ICON_MESSAGE) {
@@ -721,94 +720,6 @@ pub fn save_dialog(owner: HWND, s: &Settings, current: Option<&Path>) -> Option<
             ext: "png",
         },
     )
-}
-
-// --- keyboard hook -------------------------------------------------------------------------
-
-static TAKE_OVER: AtomicBool = AtomicBool::new(false);
-static PRINT_KEY: AtomicBool = AtomicBool::new(false);
-static KEYBOARD_THREAD: AtomicU32 = AtomicU32::new(0);
-
-/// Runs on its own thread so that a busy UI can never delay the user's typing.
-fn keyboard_thread() {
-    unsafe {
-        use windows::Win32::System::Threading::*;
-        let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
-        if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(win::instance()), 0) {
-            crate::log!("keyboard hook failed: {e}");
-        }
-        KEYBOARD_THREAD.store(GetCurrentThreadId(), Relaxed);
-        update_print_hotkey();
-        let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            match msg.message {
-                WM_HOTKEY => _ = post(WM_SHORTCUT, 0, 0),
-                WM_APP if msg.hwnd.is_invalid() => update_print_hotkey(),
-                _ => _ = DispatchMessageW(&msg),
-            }
-        }
-    }
-}
-
-/// Ctrl+Print Screen is for elevated windows, where the hook sees no keys. Print Screen alone
-/// can't be a hotkey: registering it succeeds, but Windows still opens Snipping Tool.
-fn update_print_hotkey() {
-    const ID: i32 = 1;
-    unsafe {
-        let _ = UnregisterHotKey(None, ID);
-        if PRINT_KEY.load(Relaxed)
-            && let Err(e) = RegisterHotKey(None, ID, MOD_CONTROL | MOD_NOREPEAT, VK_SNAPSHOT.0 as u32)
-        {
-            crate::log!("Ctrl+Print Screen is not available: {e}");
-        }
-    }
-}
-
-unsafe extern "system" fn keyboard_hook(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
-    // Bitmask of the shortcut keys whose key-up must be swallowed too.
-    thread_local!(static HELD: Cell<u32> = const { Cell::new(0) });
-    unsafe {
-        if code == HC_ACTION as i32 {
-            let vk = VIRTUAL_KEY((*(lp.0 as *const KBDLLHOOKSTRUCT)).vkCode as u16);
-            let slot = match vk {
-                VK_S => 0,
-                VK_R => 1,
-                VK_T => 2,
-                VK_SNAPSHOT => 3,
-                _ => return CallNextHookEx(None, code, wp, lp),
-            };
-            let bit = 1 << slot;
-            let held = HELD.get();
-            if matches!(wp.0 as u32, WM_KEYUP | WM_SYSKEYUP) {
-                if held & bit != 0 {
-                    HELD.set(held & !bit);
-                    return LRESULT(1);
-                }
-            } else {
-                if held & bit != 0 {
-                    return LRESULT(1); // auto repeat
-                }
-                let down = |k: VIRTUAL_KEY| GetAsyncKeyState(k.0 as i32) < 0;
-                let win = down(VK_LWIN) || down(VK_RWIN);
-                let (shift, other) = (down(VK_SHIFT), down(VK_CONTROL) || down(VK_MENU));
-                let hit = if vk == VK_SNAPSHOT {
-                    PRINT_KEY.load(Relaxed) && !win && !shift && !other
-                } else {
-                    TAKE_OVER.load(Relaxed) && win && shift && !other
-                };
-                if hit {
-                    HELD.set(held | bit);
-                    post(WM_SHORTCUT, slot % 3, 0);
-                    if win {
-                        // Keeps Start from opening when the Win key is released.
-                        win::send_dummy_key();
-                    }
-                    return LRESULT(1);
-                }
-            }
-        }
-        CallNextHookEx(None, code, wp, lp)
-    }
 }
 
 #[cfg(test)]

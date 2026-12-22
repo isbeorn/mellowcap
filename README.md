@@ -29,9 +29,23 @@ Mellowcap then takes over these Snipping Tool shortcuts:
 - **`Win+Shift+R`**: record the screen
 - **`Win+Shift+T`**: copy text from the screen
 
-If a window that runs as administrator has focus, press `Ctrl+Print Screen` to take a screenshot. The other shortcuts don't reach Mellowcap there.
+### Use the shortcuts over administrator windows
 
-To uninstall Mellowcap, open **Settings > Apps > Installed apps** and remove it. The shortcuts then open Snipping Tool again.
+Some games and tools run as administrator. While one has focus, Windows hides these shortcuts from Mellowcap and opens Snipping Tool. Only `Ctrl+Print Screen` still takes a screenshot with Mellowcap.
+
+To make all shortcuts work there, install the helper:
+
+```powershell
+.\target\release\mellowcap.exe --install-helper
+```
+
+Windows asks for administrator approval once. The helper starts at every sign-in, watches only for these shortcuts and tells Mellowcap to open. Mellowcap itself keeps running without administrator rights.
+
+To remove only the helper, run the same command with `--remove-helper`.
+
+### Uninstall Mellowcap
+
+Open **Settings > Apps > Installed apps** and remove Mellowcap. This also removes the helper. The shortcuts then open Snipping Tool again.
 
 ## License
 

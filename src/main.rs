@@ -7,9 +7,11 @@ mod editor;
 mod gpu;
 #[cfg(test)]
 mod hdr_tests;
+mod helper;
 mod hud;
 mod image;
 mod install;
+mod keys;
 mod overlay;
 mod palette;
 mod player;
@@ -80,12 +82,15 @@ fn restart_after_crash() {
 const RESTARTED: &str = "restarted";
 
 fn main() {
-    std::panic::set_hook(Box::new(|info| write_log(&format!("crash: {info}"))));
+    let args: Vec<String> = std::env::args().skip(1).collect();
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // First, because this part may run elevated and then must not write to the user's files,
+    // not even to the log.
+    helper::run_elevated(&args);
+    std::panic::set_hook(Box::new(|info| write_log(&format!("crash: {info}"))));
     let console = |result: std::result::Result<String, String>| {
         let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
         match result {
@@ -106,6 +111,13 @@ fn main() {
                 format!("Installed to {}", exe.display())
             });
             return console(result.map_err(|e| e.to_string()));
+        }
+        Some("--install-helper") => {
+            let result = helper::install().map(|_| "The shortcuts now also work over administrator windows.".into());
+            return console(result.map_err(|e| e.to_string()));
+        }
+        Some("--remove-helper") => {
+            return console(helper::remove().map(|_| "Helper removed.".into()).map_err(|e| e.to_string()));
         }
         Some("--uninstall") => {
             return console(install::uninstall().map(|_| "Uninstalled.".into()).map_err(|e| e.to_string()));

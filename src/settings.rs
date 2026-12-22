@@ -93,7 +93,7 @@ pub fn data_dir() -> PathBuf {
     dir
 }
 
-fn known_folder(id: &GUID) -> Option<PathBuf> {
+pub fn known_folder(id: &GUID) -> Option<PathBuf> {
     unsafe {
         let p = SHGetKnownFolderPath(id, KF_FLAG_CREATE, None).ok()?;
         let path = p.to_hstring().to_os_string();
