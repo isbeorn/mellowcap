@@ -536,6 +536,10 @@ impl App {
         let s = self.settings.borrow();
         TAKE_OVER.store(s.take_over_shortcuts, Relaxed);
         PRINT_KEY.store(s.print_key && settings::windows_print_key_enabled(), Relaxed);
+        let thread = KEYBOARD_THREAD.load(Relaxed);
+        if thread != 0 {
+            let _ = unsafe { PostThreadMessageW(thread, WM_APP, WPARAM(0), LPARAM(0)) };
+        }
     }
 
     fn tray(&self, action: NOTIFY_ICON_MESSAGE) {
@@ -723,6 +727,7 @@ pub fn save_dialog(owner: HWND, s: &Settings, current: Option<&Path>) -> Option<
 
 static TAKE_OVER: AtomicBool = AtomicBool::new(false);
 static PRINT_KEY: AtomicBool = AtomicBool::new(false);
+static KEYBOARD_THREAD: AtomicU32 = AtomicU32::new(0);
 
 /// Runs on its own thread so that a busy UI can never delay the user's typing.
 fn keyboard_thread() {
@@ -731,11 +736,30 @@ fn keyboard_thread() {
         let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
         if let Err(e) = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(win::instance()), 0) {
             crate::log!("keyboard hook failed: {e}");
-            return;
         }
+        KEYBOARD_THREAD.store(GetCurrentThreadId(), Relaxed);
+        update_print_hotkey();
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
-            DispatchMessageW(&msg);
+            match msg.message {
+                WM_HOTKEY => _ = post(WM_SHORTCUT, 0, 0),
+                WM_APP if msg.hwnd.is_invalid() => update_print_hotkey(),
+                _ => _ = DispatchMessageW(&msg),
+            }
+        }
+    }
+}
+
+/// Ctrl+Print Screen is for elevated windows, where the hook sees no keys. Print Screen alone
+/// can't be a hotkey: registering it succeeds, but Windows still opens Snipping Tool.
+fn update_print_hotkey() {
+    const ID: i32 = 1;
+    unsafe {
+        let _ = UnregisterHotKey(None, ID);
+        if PRINT_KEY.load(Relaxed)
+            && let Err(e) = RegisterHotKey(None, ID, MOD_CONTROL | MOD_NOREPEAT, VK_SNAPSHOT.0 as u32)
+        {
+            crate::log!("Ctrl+Print Screen is not available: {e}");
         }
     }
 }

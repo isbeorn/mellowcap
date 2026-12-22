@@ -29,7 +29,7 @@ Mellowcap then takes over these Snipping Tool shortcuts:
 - **`Win+Shift+R`**: record the screen
 - **`Win+Shift+T`**: copy text from the screen
 
-If a window that runs as administrator has focus, the shortcuts still open Snipping Tool. Click the Mellowcap tray icon instead.
+If a window that runs as administrator has focus, press `Ctrl+Print Screen` to take a screenshot. The other shortcuts don't reach Mellowcap there.
 
 To uninstall Mellowcap, open **Settings > Apps > Installed apps** and remove it. The shortcuts then open Snipping Tool again.
 
