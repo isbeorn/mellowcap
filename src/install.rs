@@ -68,8 +68,9 @@ pub fn register_identity() -> Result<()> {
     let installed = install_path();
     let owner = if exe != installed && installed.exists() { installed } else { exe };
     let icon = data_dir().join("icon.png");
-    if !icon.exists() {
-        std::fs::write(&icon, include_bytes!("../assets/icon.png"))?;
+    let picture = include_bytes!("../assets/icon.png");
+    if std::fs::read(&icon).ok().as_deref() != Some(picture) {
+        std::fs::write(&icon, picture)?;
     }
     let id = format!("{CLASSES}\\AppUserModelId\\{AUMID}");
     let protocol = format!("{CLASSES}\\mellowcap");

@@ -1,3 +1,5 @@
+<img src="assets/logo.svg" alt="Mellowcap logo" width="48">
+
 # Mellowcap
 
 Mellowcap is a screenshot and screen recording tool for Windows 11, written in Rust. It replaces Snipping Tool and captures high dynamic range (HDR) monitors without blown-out colors.

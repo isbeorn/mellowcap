@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" fill="none">
+  <defs>
+    <linearGradient id="mc1-cap" x1="16" y1="22" x2="112" y2="78" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FFB830" />
+      <stop offset="50%" stop-color="#FF477E" />
+      <stop offset="100%" stop-color="#6C3BFF" />
+    </linearGradient>
+    <linearGradient id="mc1-stem" x1="64" y1="76" x2="64" y2="112" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#8B45FF" />
+      <stop offset="100%" stop-color="#4A23C7" />
+    </linearGradient>
+    <mask id="mc1-slices">
+      <rect width="128" height="128" fill="#FFFFFF" />
+      <path d="M 18 74 C 42 46 74 32 114 37" stroke="#000000" stroke-width="6.5" stroke-linecap="round" />
+      <path d="M 46 77 C 64 56 88 47 120 53" stroke="#000000" stroke-width="6.5" stroke-linecap="round" />
+    </mask>
+  </defs>
+
+  
+  <path d="M 22 76 C 14 76 12 69 14 61 C 20 33 40 18 64 18 C 88 18 108 33 114 61 C 116 69 114 76 106 76 Q 64 66 22 76 Z" fill="url(#mc1-cap)" mask="url(#mc1-slices)" />
+
+  
+  <path d="M 53 79 Q 64 76 75 79 L 79 104 C 80 108 77 111 73 111 H 55 C 51 111 48 108 49 104 Z" fill="url(#mc1-stem)" />
+</svg>
