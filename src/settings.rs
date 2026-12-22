@@ -48,7 +48,11 @@ settings! {
     /// Copy edits to the clipboard again as they are made.
     auto_copy: bool = true,
     auto_save_shots: bool = true,
+    /// Keep HDR content in a second file next to the screenshot.
+    hdr_shots: bool = true,
     auto_save_recordings: bool = true,
+    /// Record HDR monitors in HDR instead of converting them to SDR.
+    hdr_recordings: bool = false,
     ask_to_save: bool = false,
     multiple_windows: bool = false,
     border: bool = false,

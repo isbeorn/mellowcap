@@ -70,6 +70,8 @@ pub struct RecordRequest {
     pub rect: RECT,
     pub mic: bool,
     pub audio: bool,
+    /// Keep HDR if the monitor shows it.
+    pub hdr: bool,
 }
 
 pub enum Outcome {
@@ -359,7 +361,8 @@ impl Overlay {
     // --- results ---------------------------------------------------------------------------
 
     fn cut(&self, rect: RECT) -> Outcome {
-        match capture::cut(&self.gpu, &self.frames, rect) {
+        let hdr = self.settings.hdr_shots && self.st.borrow().mode == Mode::Snip;
+        match capture::cut(&self.gpu, &self.frames, rect, hdr) {
             Ok(img) => Outcome::Image(img),
             Err(e) => {
                 crate::log!("cut failed: {e}");
@@ -467,7 +470,13 @@ impl Overlay {
         let request = {
             let st = self.st.borrow();
             let rect = st.selection.unwrap_or_default();
-            RecordRequest { monitor: self.frames[st.host].monitor.clone(), rect, mic: st.mic, audio: st.audio }
+            RecordRequest {
+                monitor: self.frames[st.host].monitor.clone(),
+                rect,
+                mic: st.mic,
+                audio: st.audio,
+                hdr: self.settings.hdr_recordings,
+            }
         };
         self.finish(|_| Outcome::Record(request));
     }

@@ -5,6 +5,7 @@ mod app;
 mod capture;
 mod editor;
 mod gpu;
+mod hdr;
 #[cfg(test)]
 mod hdr_tests;
 mod helper;
@@ -62,7 +63,7 @@ fn capture_to_file(args: &[String]) -> Result<()> {
         area = RECT { left: x, top: y, right: x + w, bottom: y + h };
     }
     let out = args.first().ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
-    capture::cut(&gpu, &frames, area)?.save(std::path::Path::new(out))
+    capture::cut(&gpu, &frames, area, false)?.save(std::path::Path::new(out))
 }
 
 /// The shortcuts only work while the resident process runs, so a crash must not end it for

@@ -88,13 +88,37 @@ impl Gpu {
 
     /// Reads a BGRA8 region of a texture back to the CPU.
     pub fn read_bgra(&self, tex: &ID3D11Texture2D, x: u32, y: u32, w: u32, h: u32) -> Result<Image> {
+        let data = self.read(tex, DXGI_FORMAT_B8G8R8A8_UNORM, x, y, w, h)?;
+        Ok(Image { width: w, height: h, data, hdr: None })
+    }
+
+    /// Converts to SDR and reads the result back.
+    pub fn to_sdr(&self, src: Source) -> Result<Image> {
+        let size = (src.w, src.h);
+        let out = self.texture(src.w, src.h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET)?;
+        let mut rtv = None;
+        unsafe { self.d3d.CreateRenderTargetView(&out, None, Some(&mut rtv))? };
+        self.tonemapper.convert(&self.d3d, &self.ctx, src, Target::Rgb(&rtv.unwrap()), size, 1.0)?;
+        self.read_bgra(&out, 0, 0, size.0, size.1)
+    }
+
+    /// Reads a region of a texture whose format has four values of type `T` per pixel.
+    pub fn read<T: Copy>(
+        &self,
+        tex: &ID3D11Texture2D,
+        format: DXGI_FORMAT,
+        x: u32,
+        y: u32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<T>> {
         unsafe {
             let desc = D3D11_TEXTURE2D_DESC {
                 Width: w,
                 Height: h,
                 MipLevels: 1,
                 ArraySize: 1,
-                Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                Format: format,
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 Usage: D3D11_USAGE_STAGING,
                 CPUAccessFlags: D3D11_CPU_ACCESS_READ.0 as u32,
@@ -111,10 +135,10 @@ impl Gpu {
             let mut data = Vec::with_capacity(row * h as usize);
             for y in 0..h as usize {
                 let src = (map.pData as *const u8).add(y * map.RowPitch as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(src, row));
+                data.extend_from_slice(std::slice::from_raw_parts(src.cast::<T>(), row));
             }
             self.ctx.Unmap(&staging, 0);
-            Ok(Image { width: w, height: h, data })
+            Ok(data)
         }
     }
 }
@@ -176,7 +200,7 @@ struct Params {
     white: f32,
     knee: f32,
     adapt: f32,
-    linear_src: u32,
+    mode: u32,
 }
 
 /// What to convert: a crop of a desktop texture.
@@ -194,16 +218,22 @@ pub struct Source<'a> {
 /// Where the converted pixels go.
 pub enum Target<'a> {
     Rgb(&'a ID3D11RenderTargetView),
-    Nv12 { luma: &'a ID3D11RenderTargetView, chroma: &'a ID3D11RenderTargetView },
+    /// The planes of an NV12 texture, or of a P010 texture for `hdr`, which skips the tone mapping.
+    Yuv { luma: &'a ID3D11RenderTargetView, chroma: &'a ID3D11RenderTargetView, hdr: bool },
 }
 
-struct PeakMaps {
+type Views = (ID3D11ShaderResourceView, ID3D11UnorderedAccessView);
+
+/// The bilateral grid of the tone mapping, see the shader.
+struct Grid {
     tiles: [i32; 2],
-    srv: [ID3D11ShaderResourceView; 4],
-    uav: [ID3D11UnorderedAccessView; 4],
-    /// 1x1 maximum over all tiles, as float bits.
-    global: (ID3D11ShaderResourceView, ID3D11UnorderedAccessView),
-    /// Index (2 or 3) of the most recent smoothed map, for temporal blending.
+    /// Pixels per cell, then how well the cells are connected.
+    cells: [Views; 2],
+    spread: [Views; 2],
+    result: [Views; 2],
+    /// 1x1 maximum over all pixels, as float bits.
+    global: Views,
+    /// Index of the most recent result, for temporal blending.
     current: usize,
     fresh: bool,
 }
@@ -213,12 +243,13 @@ pub struct ToneMapper {
     ps_rgb: ID3D11PixelShader,
     ps_luma: ID3D11PixelShader,
     ps_chroma: ID3D11PixelShader,
-    cs_peak: ID3D11ComputeShader,
-    cs_dilate: ID3D11ComputeShader,
+    cs_count: ID3D11ComputeShader,
+    cs_connect: ID3D11ComputeShader,
+    cs_spread: [ID3D11ComputeShader; 2],
     cs_smooth: ID3D11ComputeShader,
     params: ID3D11Buffer,
     sampler: ID3D11SamplerState,
-    maps: std::cell::RefCell<Option<PeakMaps>>,
+    grid: std::cell::RefCell<Option<Grid>>,
 }
 
 macro_rules! shader {
@@ -229,7 +260,11 @@ macro_rules! shader {
     }};
 }
 
-const TILE: i32 = 8;
+// Both also in the shader.
+const TILE: i32 = 16;
+const LEVELS: u32 = 8;
+/// Steps for spreading the curve. Must reach as far as `REACH` in the shader.
+const STEPS: usize = 24;
 
 impl ToneMapper {
     pub fn new(d3d: &ID3D11Device) -> Result<Self> {
@@ -256,17 +291,21 @@ impl ToneMapper {
                 ps_rgb: shader!(d3d, CreatePixelShader, "ps_rgb"),
                 ps_luma: shader!(d3d, CreatePixelShader, "ps_luma"),
                 ps_chroma: shader!(d3d, CreatePixelShader, "ps_chroma"),
-                cs_peak: shader!(d3d, CreateComputeShader, "cs_peak"),
-                cs_dilate: shader!(d3d, CreateComputeShader, "cs_dilate"),
+                cs_count: shader!(d3d, CreateComputeShader, "cs_count"),
+                cs_connect: shader!(d3d, CreateComputeShader, "cs_connect"),
+                cs_spread: [
+                    shader!(d3d, CreateComputeShader, "cs_spread"),
+                    shader!(d3d, CreateComputeShader, "cs_spread_diagonal"),
+                ],
                 cs_smooth: shader!(d3d, CreateComputeShader, "cs_smooth"),
                 params: params.unwrap(),
                 sampler: sampler.unwrap(),
-                maps: Default::default(),
+                grid: Default::default(),
             })
         }
     }
 
-    /// Converts `src` into `dst`. `adapt` below 1 blends the local peaks with those of the
+    /// Converts `src` into `dst`. `adapt` below 1 blends the tone mapping with that of the
     /// previous call so exposure does not pump in recordings.
     pub fn convert(
         &self,
@@ -279,46 +318,57 @@ impl ToneMapper {
     ) -> Result<()> {
         unsafe {
             let tiles = [(src.w as i32 + TILE - 1) / TILE, (src.h as i32 + TILE - 1) / TILE];
-            let mut maps = self.maps.borrow_mut();
-            if src.white.is_some() && maps.as_ref().is_none_or(|m| m.tiles != tiles) {
-                *maps = Some(PeakMaps::new(d3d, tiles)?);
+            let mode = match (&dst, src.white) {
+                (_, None) => 0,
+                (Target::Yuv { hdr: true, .. }, _) => 2,
+                _ => 1,
+            };
+            let mut grid = self.grid.borrow_mut();
+            if mode == 1 && grid.as_ref().is_none_or(|g| g.tiles != tiles) {
+                *grid = Some(Grid::new(d3d, tiles)?);
             }
-            let first = maps.as_ref().is_none_or(|m| m.fresh);
+            let first = grid.as_ref().is_none_or(|g| g.fresh);
             let params = Params {
                 src_origin: [src.x, src.y],
                 src_size: [src.w as i32, src.h as i32],
                 dst_size: [dst_size.0 as i32, dst_size.1 as i32],
                 tiles,
                 white: src.white.unwrap_or(1.0),
-                knee: 0.7,
+                knee: 0.8,
                 adapt: if first { 1.0 } else { adapt },
-                linear_src: src.white.is_some() as u32,
+                mode,
             };
             ctx.UpdateSubresource(&self.params, 0, None, (&raw const params).cast(), 0, 0);
             let cb = [Some(self.params.clone())];
-            let mut peak = None;
-            if src.white.is_some() {
-                let m = maps.as_mut().unwrap();
+            let mut result = None;
+            if mode == 1 {
+                let g = grid.as_mut().unwrap();
                 ctx.CSSetConstantBuffers(0, Some(&cb));
                 let groups = ((tiles[0] as u32).div_ceil(8), (tiles[1] as u32).div_ceil(8));
-                let next = 5 - m.current;
-                ctx.ClearUnorderedAccessViewUint(&m.global.1, &[0; 4]);
-                let pass = |cs: &ID3D11ComputeShader, inputs: [Option<&ID3D11ShaderResourceView>; 4], out: usize, global: bool| {
-                    let views = inputs.map(|v| v.cloned());
-                    let outputs = [Some(m.uav[out].clone()), global.then(|| m.global.1.clone())];
-                    ctx.CSSetUnorderedAccessViews(0, 2, Some(outputs.as_ptr()), None);
-                    ctx.CSSetShaderResources(0, Some(&views));
+                ctx.ClearUnorderedAccessViewUint(&g.global.1, &[0; 4]);
+                ctx.ClearUnorderedAccessViewFloat(&g.spread[0].1, &[0.0; 4]);
+                // Inputs in the order of the registers t0 to t4, outputs u0 to u2.
+                let pass = |cs: &ID3D11ComputeShader, inputs: [Option<&ID3D11ShaderResourceView>; 5], outputs: [Option<&Views>; 3]| {
+                    ctx.CSSetUnorderedAccessViews(0, 3, Some(outputs.map(|v| v.map(|v| v.1.clone())).as_ptr()), None);
+                    ctx.CSSetShaderResources(0, Some(&inputs.map(|v| v.cloned())));
                     ctx.CSSetShader(cs, None);
                     ctx.Dispatch(groups.0, groups.1, 1);
-                    ctx.CSSetUnorderedAccessViews(0, 2, Some([None, None].as_ptr()), None);
-                    ctx.CSSetShaderResources(0, Some(&[None, None, None, None]));
+                    ctx.CSSetUnorderedAccessViews(0, 3, Some([None, None, None].as_ptr()), None);
+                    ctx.CSSetShaderResources(0, Some(&[None, None, None, None, None]));
                 };
-                pass(&self.cs_peak, [Some(src.view), None, None, None], 0, true);
-                pass(&self.cs_dilate, [None, Some(&m.srv[0]), None, Some(&m.global.0)], 1, false);
-                pass(&self.cs_smooth, [None, Some(&m.srv[1]), Some(&m.srv[m.current]), None], next, false);
-                m.current = next;
-                m.fresh = false;
-                peak = Some(m.srv[next].clone());
+                let (peak, cells) = (Some(&g.global.0), Some(&g.cells[1].0));
+                pass(&self.cs_count, [Some(src.view), None, None, None, None], [None, Some(&g.global), Some(&g.cells[0])]);
+                pass(&self.cs_connect, [None, None, None, None, Some(&g.cells[0].0)], [None, None, Some(&g.cells[1])]);
+                for i in 0..STEPS {
+                    let (from, to) = (&g.spread[i % 2], &g.spread[(i + 1) % 2]);
+                    pass(&self.cs_spread[i % 2], [None, Some(&from.0), None, peak, cells], [Some(to), None, None]);
+                }
+                let (last, next) = (&g.spread[STEPS % 2], 1 - g.current);
+                let previous = Some(&g.result[g.current].0);
+                pass(&self.cs_smooth, [None, Some(&last.0), previous, peak, cells], [Some(&g.result[next]), None, None]);
+                g.current = next;
+                g.fresh = false;
+                result = Some(g.result[next].0.clone());
             }
 
             ctx.IASetInputLayout(None);
@@ -336,13 +386,13 @@ impl ToneMapper {
                     MaxDepth: 1.0,
                     ..Default::default()
                 }]));
-                ctx.PSSetShaderResources(0, Some(&[Some(src.view.clone()), peak.clone()]));
+                ctx.PSSetShaderResources(0, Some(&[Some(src.view.clone()), result.clone()]));
                 ctx.PSSetShader(ps, None);
                 ctx.Draw(3, 0);
             };
             match dst {
                 Target::Rgb(rtv) => draw(&self.ps_rgb, rtv, dst_size.0, dst_size.1),
-                Target::Nv12 { luma, chroma } => {
+                Target::Yuv { luma, chroma, .. } => {
                     draw(&self.ps_luma, luma, dst_size.0, dst_size.1);
                     draw(&self.ps_chroma, chroma, dst_size.0 / 2, dst_size.1 / 2);
                 }
@@ -354,25 +404,26 @@ impl ToneMapper {
     }
 }
 
-impl PeakMaps {
+impl Grid {
     fn new(d3d: &ID3D11Device, tiles: [i32; 2]) -> Result<Self> {
         let bind = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_UNORDERED_ACCESS;
-        let create = |w, h, format| {
+        let create = |w, h, format| -> Result<Views> {
             let tex = texture(d3d, w, h, format, bind)?;
             let mut uav = None;
             unsafe { d3d.CreateUnorderedAccessView(&tex, None, Some(&mut uav))? };
-            Ok::<_, Error>((srv(d3d, &tex)?, uav.unwrap()))
+            Ok((srv(d3d, &tex)?, uav.unwrap()))
         };
-        let mut views = Vec::new();
-        for _ in 0..4 {
-            views.push(create(tiles[0] as u32, tiles[1] as u32, DXGI_FORMAT_R32_FLOAT)?);
-        }
+        let pair = |format| -> Result<[Views; 2]> {
+            let (w, h) = (tiles[0] as u32, tiles[1] as u32 * LEVELS);
+            Ok([create(w, h, format)?, create(w, h, format)?])
+        };
         Ok(Self {
             tiles,
-            srv: std::array::from_fn(|i| views[i].0.clone()),
-            uav: std::array::from_fn(|i| views[i].1.clone()),
+            cells: pair(DXGI_FORMAT_R32G32_FLOAT)?,
+            spread: pair(DXGI_FORMAT_R32_FLOAT)?,
+            result: pair(DXGI_FORMAT_R32_FLOAT)?,
             global: create(1, 1, DXGI_FORMAT_R32_UINT)?,
-            current: 2,
+            current: 0,
             fresh: true,
         })
     }

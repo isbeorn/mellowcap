@@ -3,6 +3,7 @@
 use crate::annot::{Annotator, Pt, Tool, snap, upload};
 use crate::app::{self, App, Origin};
 use crate::gpu::Gpu;
+use crate::hdr;
 use crate::image::Image;
 use crate::overlay::{Mode, Shape};
 use crate::player::{self, Player};
@@ -598,7 +599,7 @@ impl Editor {
                 let clip = ClipImage::new(&img);
                 app::run_on_ui(move || {
                     if let Some(a) = app::app()
-                        && let Err(e) = shell::copy_image(a.hwnd(), &clip)
+                        && let Err(e) = shell::copy_image(a.hwnd(), &clip, announce)
                     {
                         crate::log!("copy failed: {e}");
                     }
@@ -633,7 +634,7 @@ impl Editor {
         }
         let Some(img) = self.export() else { return };
         let Some(path) = app::save_dialog(self.hwnd(), &self.settings(), current.as_deref()) else { return };
-        match img.save(&path) {
+        match hdr::save(&img, &path, current.as_ref() == Some(&path)) {
             Ok(()) => {
                 {
                     let mut st = self.st.borrow_mut();
@@ -666,7 +667,7 @@ impl Editor {
         let dir = settings::data_dir().join("Recent");
         let _ = std::fs::create_dir_all(&dir);
         let path = settings::unique_path(&dir, &settings::timestamp_name("Screenshot"), "png");
-        std::fs::write(&path, img.to_png()).ok()?;
+        img.save(&path).ok()?;
         Some(path)
     }
 
@@ -1463,6 +1464,11 @@ fn rows() -> Vec<Row> {
         ),
         ShotsFolder,
         Toggle(
+            tr("Also save screenshots in HDR", "Screenshots zusätzlich in HDR speichern"),
+            tr("Adds a second PNG file that keeps the brightness of HDR content", "Legt eine zweite PNG-Datei an, die die Helligkeit von HDR-Inhalten behält"),
+            |s| &mut s.hdr_shots,
+        ),
+        Toggle(
             tr("Automatically copy changes", "Änderungen automatisch kopieren"),
             tr("Copies the screenshot again after every edit", "Kopiert den Screenshot nach jeder Bearbeitung erneut"),
             |s| &mut s.auto_copy,
@@ -1475,6 +1481,11 @@ fn rows() -> Vec<Row> {
         Heading(tr("Screen recording", "Bildschirmaufzeichnung")),
         Toggle(tr("Automatically save screen recordings", "Bildschirmaufzeichnungen automatisch speichern"), "", |s| &mut s.auto_save_recordings),
         RecordingsFolder,
+        Toggle(
+            tr("Record HDR monitors in HDR", "HDR-Monitore in HDR aufzeichnen"),
+            tr("Keeps the brightness, but not every player can show such videos", "Behält die Helligkeit, aber nicht jeder Player kann solche Videos zeigen"),
+            |s| &mut s.hdr_recordings,
+        ),
         Toggle(tr("Include microphone input by default", "Mikrofon standardmäßig aufnehmen"), "", |s| &mut s.record_mic),
         Toggle(tr("Include system audio by default", "Systemaudio standardmäßig aufnehmen"), "", |s| &mut s.record_audio),
         Heading(tr("Appearance", "Darstellung")),
@@ -1742,7 +1753,7 @@ impl Editor {
             {
                 v.player.pause();
             }
-            (v.player.failed(), v.player.is_playing() || v.player.bitmap().is_none() || st.drag != Drag::None)
+            (v.player.failed(), v.player.is_playing() || v.player.poll() || st.drag != Drag::None)
         };
         if failed {
             {

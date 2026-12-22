@@ -2,10 +2,12 @@
 //! All coordinates are image pixels.
 
 use crate::gpu::Gpu;
+use crate::hdr::{self, Hdr, from_half, to_half};
 use crate::image::Image;
 use crate::ui::*;
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -281,14 +283,12 @@ impl Annotator {
         self.checkpoint();
         self.selected = None;
         let src = self.state.base.clone();
-        let mut out = Image::new(src.height, src.width);
-        for y in 0..src.height as usize {
-            for x in 0..src.width as usize {
-                let s = (y * src.width as usize + x) * 4;
-                let d = (x * out.width as usize + (src.height as usize - 1 - y)) * 4;
-                out.data[d..d + 4].copy_from_slice(&src.data[s..s + 4]);
-            }
-        }
+        let out = Image {
+            width: src.height,
+            height: src.width,
+            data: rotated(&src.data, src.size()),
+            hdr: src.hdr.as_ref().map(|h| Arc::new(Hdr { white: h.white, data: rotated(&h.data, src.size()) })),
+        };
         let h = src.height as f32;
         self.state.base = Rc::new(out);
         self.map_marks(|m| m.map(|p| (h - p.1, p.0)));
@@ -613,7 +613,7 @@ impl Annotator {
             Mark::Blur { a, b } => {
                 let r = bounds_of(*a, *b);
                 if let Some((area, img)) = self.mosaic(r)
-                    && let Ok(bmp) = upload(c.dc, &img)
+                    && let Ok(bmp) = c.white.map_or_else(|| upload(c.dc, &img), |w| upload_linear(c.dc, &img, w))
                 {
                     unsafe {
                         c.dc.DrawBitmap(&bmp, Some(&area.d2d()), 1.0, D2D1_INTERPOLATION_MODE_LINEAR, None, None)
@@ -642,6 +642,7 @@ impl Annotator {
         }
         let (bw, bh) = (((x1 - x0) / BLOCK).max(1), ((y1 - y0) / BLOCK).max(1));
         let mut out = Image::new(bw as u32, bh as u32);
+        let mut light = vec![0; if base.hdr.is_some() { out.data.len() } else { 0 }];
         for by in 0..bh {
             for bx in 0..bw {
                 let (sx, ex) = (x0 + (x1 - x0) * bx / bw, x0 + (x1 - x0) * (bx + 1) / bw);
@@ -656,8 +657,17 @@ impl Annotator {
                 let n = ((ex - sx) * (ey - sy)).max(1) as u32;
                 let o = ((by * bw + bx) * 4) as usize;
                 (0..4).for_each(|i| out.data[o + i] = (sum[i] / n) as u8);
+                if let Some(h) = &base.hdr {
+                    let mut sum = [0f32; 3];
+                    for y in sy..ey {
+                        let row = &h.data[(y * base.width as i32 + sx) as usize * 4..][..(ex - sx) as usize * 4];
+                        row.chunks_exact(4).for_each(|p| (0..3).for_each(|i| sum[i] += from_half(p[i])));
+                    }
+                    (0..3).for_each(|i| light[o + i] = to_half(sum[i] / n as f32));
+                }
             }
         }
+        out.hdr = base.hdr.as_ref().map(|h| Arc::new(Hdr { white: h.white, data: light }));
         if cache.len() > 64 {
             cache.clear();
         }
@@ -671,14 +681,39 @@ impl Annotator {
         if self.state.marks.is_empty() {
             return Ok((*self.state.base).clone());
         }
-        let (w, h) = (self.state.base.width, self.state.base.height);
+        let (w, h) = self.state.base.size();
+        let mut img = gpu.read_bgra(&self.flatten(gpu, None)?, 0, 0, w, h)?;
+        for p in img.data.chunks_exact_mut(4).filter(|p| p[3] != 255 && p[3] != 0) {
+            let a = p[3] as u32;
+            (0..3).for_each(|i| p[i] = ((p[i] as u32 * 255 + a / 2) / a).min(255) as u8);
+        }
+        if let Some(hdr) = &self.state.base.hdr {
+            let tex = self.flatten(gpu, Some(hdr.white))?;
+            let mut data: Vec<u16> = gpu.read(&tex, DXGI_FORMAT_R16G16B16A16_FLOAT, 0, 0, w, h)?;
+            for p in data.chunks_exact_mut(4) {
+                let a = from_half(p[3]);
+                if a > 0.0 && a < 1.0 {
+                    (0..3).for_each(|i| p[i] = to_half(from_half(p[i]) / a));
+                }
+            }
+            img.hdr = Some(Arc::new(Hdr { white: hdr.white, data }));
+        }
+        Ok(img)
+    }
+
+    /// Draws image and marks into a texture with premultiplied alpha. With `white`, the scRGB
+    /// value of SDR white, it holds the HDR side.
+    fn flatten(&self, gpu: &Rc<Gpu>, white: Option<f32>) -> Result<ID3D11Texture2D> {
+        let (w, h) = self.state.base.size();
+        let format = if white.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
         unsafe {
             let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
-            let tex = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, bind)?;
+            let tex = gpu.texture(w, h, format, bind)?;
             let dc = gpu.d2d.CreateDeviceContext(D2D1_DEVICE_CONTEXT_OPTIONS_NONE)?;
             dc.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
             let target = dc.CreateBitmapFromDxgiSurface(&tex.cast::<IDXGISurface>()?, None)?;
-            let base = upload(&dc, &self.state.base)?;
+            let base = &self.state.base;
+            let base = white.map_or_else(|| upload(&dc, base), |v| upload_linear(&dc, base, v))?;
             let brush = dc.CreateSolidColorBrush(&D2D1_COLOR_F::default(), None)?;
             let round = round_stroke(gpu)?;
             let formats = Default::default();
@@ -691,7 +726,7 @@ impl Annotator {
                 brush: &brush,
                 round: &round,
                 formats: &formats,
-                white: None,
+                white,
                 scale: 1.0,
                 origin: (0.0, 0.0),
             };
@@ -699,14 +734,21 @@ impl Annotator {
             dc.DrawBitmap(&base, None, 1.0, D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR, None, None);
             self.draw(&c, Matrix3x2::identity(), false);
             dc.EndDraw(None, None)?;
-            let mut img = gpu.read_bgra(&tex, 0, 0, w, h)?;
-            for p in img.data.chunks_exact_mut(4).filter(|p| p[3] != 255 && p[3] != 0) {
-                let a = p[3] as u32;
-                (0..3).for_each(|i| p[i] = ((p[i] as u32 * 255 + a / 2) / a).min(255) as u8);
-            }
-            Ok(img)
+            Ok(tex)
         }
     }
+}
+
+/// Turns pixels of four values by 90 degrees clockwise.
+fn rotated<T: Copy + Default>(src: &[T], (w, h): (u32, u32)) -> Vec<T> {
+    let (w, h) = (w as usize, h as usize);
+    let mut out = vec![T::default(); src.len()];
+    for (y, row) in src.chunks_exact(w * 4).enumerate() {
+        for (x, p) in row.chunks_exact(4).enumerate() {
+            out[(x * h + h - 1 - y) * 4..][..4].copy_from_slice(p);
+        }
+    }
+    out
 }
 
 /// Smooth curve through the sampled points.
@@ -743,17 +785,50 @@ pub fn upload(dc: &ID2D1DeviceContext, img: &Image) -> Result<ID2D1Bitmap1> {
             .collect::<Vec<u8>>();
         &premultiplied
     };
+    bitmap(dc, img.size(), data, DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)
+}
+
+/// Uploads an image for scRGB targets: its HDR side, or its colours with SDR white at `white`.
+fn upload_linear(dc: &ID2D1DeviceContext, img: &Image, white: f32) -> Result<ID2D1Bitmap1> {
+    let converted;
+    let light = match &img.hdr {
+        Some(h) => &h.data,
+        None => {
+            converted = hdr::from_sdr(img, white);
+            &converted
+        }
+    };
+    if img.is_opaque() {
+        return bitmap(dc, img.size(), light, DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_IGNORE);
+    }
+    let premultiplied: Vec<u16> = light
+        .chunks_exact(4)
+        .zip(img.data.chunks_exact(4))
+        .flat_map(|(p, sdr)| {
+            let a = sdr[3] as f32 / 255.0;
+            let m = |v: u16| to_half(from_half(v) * a);
+            [m(p[0]), m(p[1]), m(p[2]), to_half(a)]
+        })
+        .collect();
+    bitmap(dc, img.size(), &premultiplied, DXGI_FORMAT_R16G16B16A16_FLOAT, D2D1_ALPHA_MODE_PREMULTIPLIED)
+}
+
+/// `data` has four values per pixel.
+fn bitmap<T>(
+    dc: &ID2D1DeviceContext,
+    (width, height): (u32, u32),
+    data: &[T],
+    format: DXGI_FORMAT,
+    alpha: D2D1_ALPHA_MODE,
+) -> Result<ID2D1Bitmap1> {
     let props = D2D1_BITMAP_PROPERTIES1 {
-        pixelFormat: D2D1_PIXEL_FORMAT {
-            format: DXGI_FORMAT_B8G8R8A8_UNORM,
-            alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
-        },
+        pixelFormat: D2D1_PIXEL_FORMAT { format, alphaMode: alpha },
         dpiX: 96.0,
         dpiY: 96.0,
         ..Default::default()
     };
-    let size = D2D_SIZE_U { width: img.width, height: img.height };
-    unsafe { dc.CreateBitmap(size, Some(data.as_ptr().cast()), img.stride() as u32, &props) }
+    let pitch = width * 4 * size_of::<T>() as u32;
+    unsafe { dc.CreateBitmap(D2D_SIZE_U { width, height }, Some(data.as_ptr().cast()), pitch, &props) }
 }
 
 /// Clips a rectangle to the image and rounds it to whole pixels.
@@ -816,9 +891,15 @@ mod tests {
     #[test]
     fn rotation_four_times_is_identity() {
         let mut a = blank(5, 3);
-        Rc::make_mut(&mut a.state.base).data[4] = 7;
+        let base = Rc::make_mut(&mut a.state.base);
+        base.data[4] = 7;
+        base.hdr = Some(Arc::new(Hdr { white: 1.0, data: base.data.iter().map(|v| *v as u16).collect() }));
         let before = a.base().data.clone();
-        (0..4).for_each(|_| a.rotate());
+        for _ in 0..4 {
+            a.rotate();
+            let b = a.base();
+            assert!(b.data.iter().zip(&b.hdr.as_ref().unwrap().data).all(|(a, b)| *a as u16 == *b));
+        }
         assert_eq!(a.base().data, before);
     }
 
@@ -858,7 +939,19 @@ mod tests {
         }
         stroke(&mut a, Tool::Blur, (100.0, 0.0), (200.0, 100.0));
         stroke(&mut a, Tool::Pen, (10.0, 50.0), (60.0, 50.0));
+        // The HDR side: the same stripes, but the bright ones at five times SDR white.
+        let light = a.base().data.chunks_exact(4).flat_map(|p| [if p[0] == 0 { 0 } else { to_half(15.0) }; 4]).collect();
+        Rc::make_mut(&mut a.state.base).hdr = Some(Arc::new(Hdr { white: 3.0, data: light }));
         let img = a.export(&gpu).unwrap();
+        let hdr = img.hdr.clone().unwrap();
+        let at = |x: usize| [0, 1, 2].map(|c| from_half(hdr.data[(50 * 200 + x) * 4 + c]));
+        assert_eq!((at(0), at(1)), ([0.0; 3], [15.0; 3]));
+        let red = [0xe8, 0x12, 0x24].map(|c| srgb_to_linear(c as f32 / 255.0) * 3.0);
+        assert!(at(30).iter().zip(red).all(|(a, b)| (a - b).abs() < 0.01), "{:?} instead of {red:?}", at(30));
+        for x in 110..190 {
+            // Blocks are 14 or 15 pixels wide, so one stripe more or less.
+            assert!((at(x)[0] - 7.5).abs() < 0.6, "detail left at {x}: {:?}", at(x));
+        }
         assert_eq!(img.pixel(30, 50), [0x24, 0x12, 0xe8, 255]);
         assert_eq!(img.pixel(0, 0), [0, 0, 0, 255]);
         assert_eq!(img.pixel(1, 0), [255, 255, 255, 255]);

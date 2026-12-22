@@ -1,9 +1,11 @@
 //! Screen recording: Windows.Graphics.Capture -> HDR to SDR conversion on the GPU -> NV12 ->
-//! H.264/AAC in MP4. Runs entirely on its own threads and its own D3D device.
+//! H.264/AAC in MP4. HDR recordings go through P010 to HEVC or AV1 instead. Runs entirely on
+//! its own threads and its own D3D device.
 
 use crate::capture::{capture_session, frame_texture};
 use crate::gpu::{Source, Target, ToneMapper, create_device, srv};
 use crate::overlay::RecordRequest;
+use crate::settings::tr;
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -140,12 +142,72 @@ fn pack(hi: u32, lo: u32) -> u64 {
     (hi as u64) << 32 | lo as u64
 }
 
-fn create_writer(path: &Path, manager: &IMFDXGIDeviceManager, w: u32, h: u32, hardware: bool) -> Result<Writer> {
+#[derive(Clone, Copy)]
+struct Codec {
+    name: &'static str,
+    format: GUID,
+    profile: u32,
+    hdr: bool,
+    hardware: bool,
+}
+
+const H264: Codec = Codec {
+    name: "H.264",
+    format: MFVideoFormat_H264,
+    profile: eAVEncH264VProfile_High.0 as u32,
+    hdr: false,
+    hardware: true,
+};
+const HEVC: Codec = Codec {
+    name: "HEVC",
+    format: MFVideoFormat_HEVC,
+    profile: eAVEncH265VProfile_Main_420_10.0 as u32,
+    hdr: true,
+    hardware: true,
+};
+const AV1: Codec = Codec {
+    name: "AV1",
+    format: MFVideoFormat_AV1,
+    profile: eAVEncAV1VProfile_Main_420_10.0 as u32,
+    hdr: true,
+    hardware: true,
+};
+
+/// Codecs in the order to try.
+fn codecs(hdr: bool) -> Vec<Codec> {
+    let mut list = Vec::new();
+    if hdr {
+        // HEVC plays on more devices. Windows may lack its decoder though, and then we could
+        // not show the recording.
+        list.extend([HEVC, AV1]);
+        list.sort_by_key(|c| !can_decode(&c.format));
+    }
+    // Hardware encoders reject some sizes, e.g. very small ones. Software then takes over.
+    list.extend([H264, Codec { hardware: false, ..H264 }]);
+    list
+}
+
+fn can_decode(format: &GUID) -> bool {
+    let input = MFT_REGISTER_TYPE_INFO { guidMajorType: MFMediaType_Video, guidSubtype: *format };
+    let (mut list, mut n) = (std::ptr::null_mut(), 0);
+    unsafe {
+        if MFTEnumEx(MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_ALL, Some(&input), None, &mut list, &mut n).is_err() {
+            return false;
+        }
+        for i in 0..n as usize {
+            drop(list.add(i).read());
+        }
+        CoTaskMemFree(Some(list.cast()));
+    }
+    n > 0
+}
+
+fn create_writer(path: &Path, manager: &IMFDXGIDeviceManager, w: u32, h: u32, codec: &Codec) -> Result<Writer> {
     unsafe {
         let mut attrs = None;
         MFCreateAttributes(&mut attrs, 4)?;
         let attrs = attrs.unwrap();
-        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, hardware as u32)?;
+        attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, codec.hardware as u32)?;
         attrs.SetUINT32(&MF_SINK_WRITER_DISABLE_THROTTLING, 1)?;
         attrs.SetUnknown(&MF_SINK_WRITER_D3D_MANAGER, manager)?;
         let sink = MFCreateSinkWriterFromURL(&HSTRING::from(path), None, &attrs)?;
@@ -158,18 +220,23 @@ fn create_writer(path: &Path, manager: &IMFDXGIDeviceManager, w: u32, h: u32, ha
             t.SetUINT64(&MF_MT_FRAME_RATE, pack(FPS, 1))?;
             t.SetUINT64(&MF_MT_PIXEL_ASPECT_RATIO, pack(1, 1))?;
             t.SetUINT32(&MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive.0 as u32)?;
-            // What the shader produces: BT.709 limited range.
-            t.SetUINT32(&MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT709.0 as u32)?;
-            t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT709.0 as u32)?;
-            t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_709.0 as u32)?;
+            // What the shader produces.
+            let (matrix, primaries, transfer) = if codec.hdr {
+                (MFVideoTransferMatrix_BT2020_10, MFVideoPrimaries_BT2020, MFVideoTransFunc_2084)
+            } else {
+                (MFVideoTransferMatrix_BT709, MFVideoPrimaries_BT709, MFVideoTransFunc_709)
+            };
+            t.SetUINT32(&MF_MT_YUV_MATRIX, matrix.0 as u32)?;
+            t.SetUINT32(&MF_MT_VIDEO_PRIMARIES, primaries.0 as u32)?;
+            t.SetUINT32(&MF_MT_TRANSFER_FUNCTION, transfer.0 as u32)?;
             t.SetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0 as u32)?;
             Ok(t)
         };
-        let out = video_type(&MFVideoFormat_H264)?;
+        let out = video_type(&codec.format)?;
         out.SetUINT32(&MF_MT_AVG_BITRATE, bitrate(w, h))?;
-        out.SetUINT32(&MF_MT_MPEG2_PROFILE, eAVEncH264VProfile_High.0 as u32)?;
+        out.SetUINT32(&MF_MT_MPEG2_PROFILE, codec.profile)?;
         let video = sink.AddStream(&out)?;
-        let input = video_type(&MFVideoFormat_NV12)?;
+        let input = video_type(if codec.hdr { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 })?;
         sink.SetInputMediaType(video, &input, None)?;
 
         let audio_type = |subtype: &GUID, bytes: u32| -> Result<IMFMediaType> {
@@ -207,11 +274,16 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
         MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
         let manager = manager.unwrap();
         manager.ResetDevice(&d3d, token)?;
-        // Hardware encoders reject some sizes, e.g. very small ones. Software then takes over.
-        let writer = create_writer(path, &manager, w, h, true).or_else(|e| {
-            crate::log!("hardware encoder refused {w}x{h}: {e}");
-            create_writer(path, &manager, w, h, false)
-        })?;
+        let wants_hdr = req.hdr && m.hdr;
+        let mut writer = Err(Error::empty());
+        let mut hdr = false;
+        for codec in codecs(wants_hdr) {
+            hdr = codec.hdr;
+            writer = create_writer(path, &manager, w, h, &codec);
+            let Err(e) = &writer else { break };
+            crate::log!("{} encoder (hardware {}) refused {w}x{h}: {e}", codec.name, codec.hardware);
+        }
+        let writer = writer?;
 
         let mut allocator = std::ptr::null_mut();
         MFCreateVideoSampleAllocatorEx(&IMFVideoSampleAllocatorEx::IID, &mut allocator)?;
@@ -240,7 +312,7 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
         session.StartCapture()?;
 
         let mut encoder =
-            Encoder { d3d, ctx, allocator, writer, last: None, last_time: -SECOND, audio_frames: 0, size: (w, h) };
+            Encoder { d3d, ctx, allocator, writer, last: None, last_time: -SECOND, audio_frames: 0, size: (w, h), hdr };
         let mut held: Option<Direct3D11CaptureFrame> = None;
         let mut result = Ok(());
         while !shared.stop.load(Acquire) {
@@ -285,7 +357,13 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
         encoder.write_audio(&rx)?;
         let end = shared.clock.now().ok_or_else(|| Error::new(E_FAIL, "no frame was captured"))?;
         encoder.repeat(end)?;
-        encoder.writer.sink.Finalize()
+        encoder.writer.sink.Finalize()?;
+        if wants_hdr && !hdr {
+            crate::app::run_on_ui(|| {
+                crate::hud::banner(tr("Recorded in SDR, this PC can't encode HDR", "In SDR aufgezeichnet, dieser PC kann kein HDR kodieren"))
+            });
+        }
+        Ok(())
     }
 }
 
@@ -298,6 +376,7 @@ struct Encoder {
     last_time: i64,
     audio_frames: i64,
     size: (u32, u32),
+    hdr: bool,
 }
 
 impl Encoder {
@@ -336,8 +415,13 @@ impl Encoder {
                 self.d3d.CreateRenderTargetView(&tex, Some(&desc), Some(&mut view))?;
                 Ok::<_, Error>(view.unwrap())
             };
-            let (luma, chroma) = (plane(DXGI_FORMAT_R8_UNORM)?, plane(DXGI_FORMAT_R8G8_UNORM)?);
-            let target = Target::Nv12 { luma: &luma, chroma: &chroma };
+            let (one, two) = if self.hdr {
+                (DXGI_FORMAT_R16_UNORM, DXGI_FORMAT_R16G16_UNORM)
+            } else {
+                (DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_R8G8_UNORM)
+            };
+            let (luma, chroma) = (plane(one)?, plane(two)?);
+            let target = Target::Yuv { luma: &luma, chroma: &chroma, hdr: self.hdr };
             tonemapper.convert(&self.d3d, &self.ctx, source, target, self.size, 0.12)?;
             self.submit(sample, time)
         }

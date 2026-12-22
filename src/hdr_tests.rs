@@ -2,6 +2,7 @@
 
 use crate::capture::{self, Frame, Monitor};
 use crate::gpu::Gpu;
+use crate::hdr::from_half;
 use crate::image::Image;
 use crate::overlay::RecordRequest;
 use crate::ui::{Surface, rect, rgb};
@@ -133,13 +134,61 @@ fn hdr_highlights_keep_detail() {
     assert_eq!(&img.pixel(W as u32 - 100, 96)[..3], &[255; 3], "white far from the highlight changed");
 }
 
-/// Records a pattern on every monitor, then trims the video and exports it as GIF. Colours
-/// must survive, including the steps of HDR highlights.
+/// A cut has the original brightness next to the SDR version, also across monitors. Without
+/// HDR content there is nothing to keep.
+#[test]
+fn hdr_content_is_kept() {
+    let (_turn, gpu, monitors) = setup();
+    let Some(m) = monitors.iter().find(|m| m.hdr) else {
+        println!("no HDR monitor, skipped");
+        return;
+    };
+    let area = |r: RECT| RECT { left: r.left + 40, top: r.top + 40, right: r.left + 40 + W, bottom: r.top + 40 + H };
+    let bright = |c: &crate::ui::Canvas, v: f32| {
+        c.fill(rect(0.0, 0.0, W as f32, H as f32), rgb(0x808080));
+        unsafe {
+            c.brush.SetColor(&D2D1_COLOR_F { r: v, g: v * 0.5, b: v * 0.25, a: 1.0 });
+            c.dc.FillRectangle(&rect(0.0, 0.0, 100.0, 100.0).d2d(), c.brush);
+        }
+    };
+    let (frame, ..) = show(&gpu, m, true, |c| bright(c, m.white));
+    assert!(capture::cut(&gpu, &[frame], area(m.rect), true).unwrap().hdr.is_none());
+
+    let (frame, ..) = show(&gpu, m, true, |c| bright(c, m.white * 2.0));
+    let frames = [frame];
+    assert!(capture::cut(&gpu, &frames, area(m.rect), false).unwrap().hdr.is_none());
+    let img = capture::cut(&gpu, &frames, area(m.rect), true).unwrap();
+    let hdr = img.hdr.as_ref().unwrap();
+    let at = |x: usize, y: usize| [0, 1, 2].map(|c| from_half(hdr.data[(y * W as usize + x) * 4 + c]));
+    let gray = crate::ui::srgb_to_linear(128.0 / 255.0) * m.white;
+    for (got, want) in at(50, 50).into_iter().zip([2.0, 1.0, 0.5].map(|v| v * m.white)).chain([(at(300, 150)[1], gray)]) {
+        assert!((got - want).abs() < want * 0.01, "{got} instead of {want}");
+    }
+
+    // The part on another monitor is brought to the same white.
+    let Some(other) = monitors.iter().find(|o| !o.hdr) else { return };
+    let _bright = open(&gpu, m, true, |c| bright(c, m.white * 2.0));
+    let _plain = open(&gpu, other, false, |c| c.fill(rect(0.0, 0.0, W as f32, H as f32), rgb(0x808080)));
+    let frames = [capture::grab(&gpu, m).unwrap(), capture::grab(&gpu, other).unwrap()];
+    let all = capture::union(m.rect, other.rect);
+    let img = capture::cut(&gpu, &frames, all, true).unwrap();
+    let hdr = img.hdr.as_ref().unwrap();
+    let at = |r: RECT, x: i32, y: i32| {
+        let (x, y) = (r.left - all.left + 40 + x, r.top - all.top + 40 + y);
+        from_half(hdr.data[(y as usize * img.width as usize + x as usize) * 4])
+    };
+    assert!((at(m.rect, 50, 50) - 2.0 * m.white).abs() < 0.05 * m.white);
+    assert!((at(other.rect, 50, 50) - gray).abs() < gray * 0.01);
+}
+
+/// Records a pattern on every monitor, in HDR too where possible, then plays and trims the video
+/// and exports it as GIF. Colours must survive, including the steps of HDR highlights.
 #[test]
 fn recording_keeps_colours() {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).unwrap() };
     let (_turn, gpu, monitors) = setup();
-    for (n, m) in monitors.iter().enumerate() {
+    let jobs = monitors.iter().flat_map(|m| [(m, false), (m, true)]).filter(|(m, hdr)| m.hdr || !hdr);
+    for (n, (m, hdr)) in jobs.enumerate() {
         let draw = |c: &crate::ui::Canvas, tick: i32| {
             c.fill(rect(0.0, 0.0, W as f32, H as f32), rgb(0xffffff));
             c.fill(rect(400.0 + (tick * 4 % 300) as f32, 0.0, 40.0, H as f32), rgb(0x3060c0));
@@ -162,6 +211,7 @@ fn recording_keeps_colours() {
             rect: RECT { left, top, right: left + W, bottom: top + H },
             mic: false,
             audio: false,
+            hdr,
         };
         let dir = std::env::temp_dir();
         let file = |ext: &str| dir.join(format!("mellowcap-test-{}-{n}.{ext}", std::process::id()));
@@ -182,7 +232,16 @@ fn recording_keeps_colours() {
 
         let length = player::duration(&video).unwrap();
         assert!((0.8..1.8).contains(&length), "recorded {length} s");
+        if hdr && !player::is_hdr(&video) {
+            println!("this PC can't encode HDR, skipped");
+            let _ = std::fs::remove_file(&video);
+            continue;
+        }
         player::trim(&video, &short, 0.2, 0.7).unwrap();
+        assert_eq!(player::is_hdr(&short), hdr);
+        let white = played(&gpu, &short).pixel(W as u32 - 8, 96);
+        println!("hdr {hdr}: white plays as {white:?}");
+        assert!(white[..3].iter().all(|v| *v >= 252), "white plays as {white:?}");
         let trimmed = player::duration(&short).unwrap();
         assert!((0.45..0.55).contains(&trimmed), "trimmed to {trimmed} s");
         player::export_gif(&short, &gif, true).unwrap();
@@ -209,6 +268,21 @@ fn recording_keeps_colours() {
             assert!(last[1] < 200 && last[0] < 150, "highlight lost its colour: {last:?}");
         }
     }
+}
+
+/// The picture the player shows after opening a video.
+fn played(gpu: &Rc<Gpu>, path: &std::path::Path) -> Image {
+    use windows::core::Interface;
+    let player = player::Player::open(path).unwrap();
+    let dc = unsafe { gpu.d2d.CreateDeviceContext(Default::default()).unwrap() };
+    let began = Instant::now();
+    while !player.update(&dc, &gpu.d3d).unwrap() {
+        assert!(began.elapsed().as_secs() < 5 && !player.failed(), "no picture");
+        settle(10);
+    }
+    let tex = unsafe { player.bitmap().unwrap().GetSurface().unwrap().cast().unwrap() };
+    let (w, h) = player.size.get();
+    gpu.read_bgra(&tex, 0, 0, w, h).unwrap()
 }
 
 const BLOCKS: [u32; 8] = [0x000000, 0x404040, 0x808080, 0xc0c0c0, 0xc02020, 0x20c020, 0x2020c0, 0xc0c020];

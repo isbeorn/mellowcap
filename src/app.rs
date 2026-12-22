@@ -4,8 +4,9 @@
 use crate::capture;
 use crate::editor::{Content, Editor};
 use crate::gpu::Gpu;
+use crate::hdr::{self, Hdr};
 use crate::hud::Hud;
-use crate::image::Image;
+use crate::image::{self, Image};
 use crate::keys::{self, WM_SHORTCUT};
 use crate::overlay::{self, MarkupAction, Mode, Outcome, Overlay, RecordRequest, Shape};
 use crate::settings::{self, Settings, tr};
@@ -14,6 +15,7 @@ use crate::win::{self, CONTROLLER_CLASS, Create, Handler};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering::*};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::*;
@@ -296,8 +298,8 @@ impl App {
         if matches!(ext.as_str(), "mp4" | "m4v" | "mov" | "mkv" | "wmv" | "webm") {
             return self.show_editor(Content::Video(path.into()));
         }
-        match Image::load(path) {
-            Ok(img) => self.show_editor(Content::Image(img, Some(path.into()))),
+        match self.gpu().and_then(|gpu| hdr::open(&gpu, path)) {
+            Ok((img, path)) => self.show_editor(Content::Image(img, Some(path))),
             Err(e) => {
                 crate::log!("cannot open {}: {e}", path.display());
                 crate::hud::banner(tr("This file can't be opened", "Diese Datei kann nicht geöffnet werden"));
@@ -352,21 +354,25 @@ impl App {
             unsafe { SetTimer(Some(self.hwnd()), TIMER_DELAY, delay * 1000, None) };
             return;
         }
-        if origin == Origin::Editor && !self.editors.borrow().is_empty() {
-            // Let the compositor drop our own windows from the screen first.
-            let _ = unsafe { DwmFlush().and_then(|_| DwmFlush()) };
-        }
         self.snip_now(mode, shape, origin);
     }
 
     fn snip_now(self: &Rc<Self>, mode: Mode, shape: Shape, origin: Origin) {
         let started = Instant::now();
+        if shell::hide_toast() {
+            // Windows takes up to 20 ms to remove it.
+            std::thread::sleep(Duration::from_millis(60));
+        } else if origin == Origin::Editor && !self.editors.borrow().is_empty() {
+            // Let the compositor drop our own windows from the screen first.
+            let _ = unsafe { DwmFlush().and_then(|_| DwmFlush()) };
+        }
         let result = self.gpu().and_then(|gpu| {
             let frames = capture::grab_all(&gpu)?;
             crate::trace!("frozen after {:?}", started.elapsed());
             if shape == Shape::Full && mode == Mode::Snip {
                 let all = frames.iter().map(|f| f.monitor.rect).reduce(capture::union).unwrap_or_default();
-                self.finished(Outcome::Image(capture::cut(&gpu, &frames, all)?), origin);
+                let hdr = self.settings.borrow().hdr_shots;
+                self.finished(Outcome::Image(capture::cut(&gpu, &frames, all, hdr)?), origin);
                 return Ok(None);
             }
             let this = self.clone();
@@ -407,7 +413,7 @@ impl App {
                 MarkupAction::Edit => self.deliver(img, Origin::Editor, true),
                 MarkupAction::SaveAs => {
                     if let Some(path) = save_dialog(self.hwnd(), &self.settings(), None)
-                        && let Err(e) = img.save(&path)
+                        && let Err(e) = hdr::save(&img, &path, false)
                     {
                         crate::log!("save failed: {e}");
                     }
@@ -449,25 +455,32 @@ impl App {
         std::thread::spawn(move || {
             let _work = work;
             let clip = ClipImage::new(&img);
-            let target = saved.clone().unwrap_or_else(|| temp_shot(&stem));
-            // Without auto save the notification still needs a file for its preview.
-            let need_file = saved.is_some() || origin == Origin::Shortcut;
-            let copied = clip;
-            let written = need_file.then(|| {
-                let _ = std::fs::create_dir_all(target.parent().unwrap());
-                std::fs::write(&target, &copied.png)
-            });
+            let (tx, copied) = std::sync::mpsc::channel();
             run_on_ui(move || {
                 let Some(a) = app() else { return };
-                let copy = shell::copy_image(a.hwnd(), &copied);
+                let copy = shell::copy_image(a.hwnd(), &clip, true);
                 crate::trace!("on the clipboard after {:?}", started.elapsed());
                 if let Err(e) = &copy {
                     crate::log!("copy failed: {e}");
                 }
-                if origin == Origin::Shortcut && announce {
-                    announce_shot(copy.is_ok(), written, saved.is_some(), &target);
-                }
+                let _ = tx.send(copy.is_ok());
             });
+            // Without auto save the notification still needs a file for its preview.
+            if saved.is_none() && origin != Origin::Shortcut {
+                return;
+            }
+            let target = saved.clone().unwrap_or_else(|| temp_shot(&stem));
+            let _ = std::fs::create_dir_all(target.parent().unwrap());
+            let written = hdr::save(&img, &target, true).map_err(|e| e.to_string());
+            crate::trace!("saved after {:?}", started.elapsed());
+            if let Err(e) = &written {
+                crate::log!("save failed: {e}");
+            }
+            if origin == Origin::Shortcut && announce {
+                run_on_ui(move || {
+                    announce_shot(copied.try_recv().unwrap_or(false), written.is_ok(), saved.is_some(), &target)
+                });
+            }
         });
     }
 
@@ -663,23 +676,21 @@ fn temp_shot(stem: &str) -> PathBuf {
             .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
             .collect();
         files.sort();
-        for (_, path) in files.iter().rev().skip(20) {
+        for (_, path) in files.iter().rev().skip(40) {
             let _ = std::fs::remove_file(path);
         }
     }
     settings::unique_path(&dir, stem, "png")
 }
 
-fn announce_shot(copied: bool, written: Option<std::io::Result<()>>, auto_save: bool, path: &Path) {
+fn announce_shot(copied: bool, ok: bool, auto_save: bool, path: &Path) {
     let title = if copied {
         tr("Screenshot copied to clipboard", "Screenshot in Zwischenablage kopiert")
     } else {
         tr("Screenshot wasn't copied", "Screenshot wurde nicht kopiert")
     };
-    let ok = matches!(written, Some(Ok(())));
-    let body = match (&written, auto_save) {
-        (Some(Err(e)), _) => {
-            crate::log!("save failed: {e}");
+    let body = match (ok, auto_save) {
+        (false, _) => {
             tr("It could not be saved to the screenshots folder.", "Er konnte nicht im Screenshotordner gespeichert werden.")
         }
         (_, true) => tr("Automatically saved to screenshots folder.", "Automatisch im Screenshotordner gespeichert."),
@@ -695,7 +706,14 @@ fn with_border(img: &Image, color: u32, width: u32) -> Image {
     let mut out = Image::new(img.width + 2 * width, img.height + 2 * width);
     let px = [color as u8, (color >> 8) as u8, (color >> 16) as u8, 255];
     out.data.chunks_exact_mut(4).for_each(|p| p.copy_from_slice(&px));
-    out.blit(img, width as i32, width as i32);
+    let at = width as i32;
+    out.blit(img, at, at);
+    out.hdr = img.hdr.as_ref().map(|hdr| {
+        let px = Image { width: 1, height: 1, data: px.to_vec(), hdr: None };
+        let mut data = hdr::from_sdr(&px, hdr.white).repeat(out.data.len() / 4);
+        image::blit(&mut data, out.size(), &hdr.data, img.size(), at, at);
+        Arc::new(Hdr { white: hdr.white, data })
+    });
     out
 }
 

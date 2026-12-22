@@ -1,7 +1,9 @@
 //! Monitor enumeration and still capture of the desktop at native precision.
 
-use crate::gpu::{Gpu, Source, Target, srv};
-use crate::image::Image;
+use crate::gpu::{Gpu, Source, srv};
+use crate::hdr::{self, Hdr};
+use crate::image::{Image, blit};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 use windows::Graphics::Capture::*;
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -280,12 +282,17 @@ impl Frame {
             img.data.iter_mut().skip(3).step_by(4).for_each(|a| *a = 255);
             return Ok(img);
         }
-        let out = gpu.texture(w, h, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_RENDER_TARGET)?;
-        let mut rtv = None;
-        unsafe { gpu.d3d.CreateRenderTargetView(&out, None, Some(&mut rtv))? };
-        let source = Source { view: &self.view, x, y, w, h, white: Some(self.monitor.white) };
-        gpu.tonemapper.convert(&gpu.d3d, &gpu.ctx, source, Target::Rgb(&rtv.unwrap()), (w, h), 1.0)?;
-        gpu.read_bgra(&out, 0, 0, w, h)
+        gpu.to_sdr(Source { view: &self.view, x, y, w, h, white: Some(self.monitor.white) })
+    }
+
+    /// Reads a region with its original brightness. `None` if SDR can hold all of it.
+    fn read_hdr(&self, gpu: &Gpu, x: i32, y: i32, w: u32, h: u32) -> Result<Option<Arc<Hdr>>> {
+        if !self.float {
+            return Ok(None);
+        }
+        let white = self.monitor.white;
+        let data = gpu.read(&self.tex, DXGI_FORMAT_R16G16B16A16_FLOAT, x as u32, y as u32, w, h)?;
+        Ok(hdr::has_content(&data, white).then(|| Arc::new(Hdr { white, data })))
     }
 }
 
@@ -308,8 +315,9 @@ pub fn union(a: RECT, b: RECT) -> RECT {
     }
 }
 
-/// Cuts a virtual desktop rectangle out of the frozen frames.
-pub fn cut(gpu: &Gpu, frames: &[Frame], rect: RECT) -> Result<Image> {
+/// Cuts a virtual desktop rectangle out of the frozen frames. With `hdr`, HDR content is also
+/// kept with its original brightness.
+pub fn cut(gpu: &Gpu, frames: &[Frame], rect: RECT, hdr: bool) -> Result<Image> {
     let bounds = frames.iter().map(|f| f.monitor.rect).reduce(union).unwrap_or_default();
     let rect = intersect(rect, bounds).ok_or_else(Error::empty)?;
     let mut parts = Vec::new();
@@ -317,7 +325,12 @@ pub fn cut(gpu: &Gpu, frames: &[Frame], rect: RECT) -> Result<Image> {
         if let Some(r) = intersect(rect, f.monitor.rect) {
             let m = f.monitor.rect;
             let (w, h) = ((r.right - r.left) as u32, (r.bottom - r.top) as u32);
-            parts.push((r, f.read_sdr(gpu, r.left - m.left, r.top - m.top, w, h)?));
+            let (x, y) = (r.left - m.left, r.top - m.top);
+            let mut img = f.read_sdr(gpu, x, y, w, h)?;
+            if hdr {
+                img.hdr = f.read_hdr(gpu, x, y, w, h)?;
+            }
+            parts.push((r, img));
         }
     }
     if parts.len() == 1 && parts[0].0 == rect {
@@ -326,6 +339,21 @@ pub fn cut(gpu: &Gpu, frames: &[Frame], rect: RECT) -> Result<Image> {
     let mut out = Image::new((rect.right - rect.left) as u32, (rect.bottom - rect.top) as u32);
     for (r, img) in &parts {
         out.blit(img, r.left - rect.left, r.top - rect.top);
+    }
+    if let Some(white) = parts.iter().find_map(|(_, img)| img.hdr.as_ref().map(|h| h.white)) {
+        let mut data = vec![0; out.data.len()];
+        for (r, img) in &parts {
+            let converted;
+            let part = match &img.hdr {
+                Some(h) => &h.data,
+                None => {
+                    converted = hdr::from_sdr(img, white);
+                    &converted
+                }
+            };
+            blit(&mut data, out.size(), part, img.size(), r.left - rect.left, r.top - rect.top);
+        }
+        out.hdr = Some(Arc::new(Hdr { white, data }));
     }
     Ok(out)
 }

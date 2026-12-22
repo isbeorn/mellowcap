@@ -1,6 +1,8 @@
 //! CPU-side images: compositing, PNG encoding and WIC decoding/encoding.
 
+use crate::hdr::Hdr;
 use std::path::Path;
+use std::sync::Arc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::*;
@@ -12,11 +14,33 @@ pub struct Image {
     pub width: u32,
     pub height: u32,
     pub data: Vec<u8>,
+    /// Set if the picture has content that BGRA8 cannot hold.
+    pub hdr: Option<Arc<Hdr>>,
+}
+
+/// Copies a picture with four values per pixel into another one with its top left corner at
+/// (x, y), clipped. Sizes are width and height.
+pub fn blit<T: Copy>(dst: &mut [T], to: (u32, u32), src: &[T], from: (u32, u32), x: i32, y: i32) {
+    let x0 = x.max(0);
+    let x1 = (x + from.0 as i32).min(to.0 as i32);
+    if x1 <= x0 {
+        return;
+    }
+    for row in 0..from.1 as i32 {
+        let dy = y + row;
+        if dy < 0 || dy >= to.1 as i32 {
+            continue;
+        }
+        let n = (x1 - x0) as usize * 4;
+        let s = (row as usize * from.0 as usize + (x0 - x) as usize) * 4;
+        let d = (dy as usize * to.0 as usize + x0 as usize) * 4;
+        dst[d..d + n].copy_from_slice(&src[s..s + n]);
+    }
 }
 
 impl Image {
     pub fn new(width: u32, height: u32) -> Self {
-        Self { width, height, data: vec![0; width as usize * height as usize * 4] }
+        Self { width, height, data: vec![0; width as usize * height as usize * 4], hdr: None }
     }
 
     pub fn stride(&self) -> usize {
@@ -28,28 +52,25 @@ impl Image {
         self.data[i..i + 4].try_into().unwrap()
     }
 
-    /// Copies `src` into this image with its top left corner at (x, y), clipped.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
+    }
+
+    /// Copies the 8-bit side of `src` into this image with its top left corner at (x, y), clipped.
     pub fn blit(&mut self, src: &Image, x: i32, y: i32) {
-        let x0 = x.max(0);
-        let x1 = (x + src.width as i32).min(self.width as i32);
-        if x1 <= x0 {
-            return;
-        }
-        for row in 0..src.height as i32 {
-            let dy = y + row;
-            if dy < 0 || dy >= self.height as i32 {
-                continue;
-            }
-            let n = (x1 - x0) as usize * 4;
-            let s = row as usize * src.stride() + (x0 - x) as usize * 4;
-            let d = dy as usize * self.stride() + x0 as usize * 4;
-            self.data[d..d + n].copy_from_slice(&src.data[s..s + n]);
-        }
+        let size = self.size();
+        blit(&mut self.data, size, &src.data, src.size(), x, y);
     }
 
     pub fn crop(&self, x: u32, y: u32, w: u32, h: u32) -> Image {
         let mut out = Image::new(w, h);
-        out.blit(self, -(x as i32), -(y as i32));
+        let (x, y) = (-(x as i32), -(y as i32));
+        out.blit(self, x, y);
+        out.hdr = self.hdr.as_ref().map(|hdr| {
+            let mut data = vec![0; out.data.len()];
+            blit(&mut data, (w, h), &hdr.data, self.size(), x, y);
+            Arc::new(Hdr { white: hdr.white, data })
+        });
         out
     }
 
@@ -57,7 +78,7 @@ impl Image {
         self.data.chunks_exact(4).all(|p| p[3] == 255)
     }
 
-    pub fn to_png(&self) -> Vec<u8> {
+    pub fn to_png(&self, compression: png::Compression) -> Vec<u8> {
         let opaque = self.is_opaque();
         let mut raw = Vec::with_capacity(self.data.len());
         if opaque {
@@ -69,7 +90,7 @@ impl Image {
         let mut enc = png::Encoder::new(&mut out, self.width, self.height);
         enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(png::Compression::Fast);
+        enc.set_compression(compression);
         enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let mut writer = enc.write_header().expect("PNG header");
         writer.write_image_data(&raw).expect("PNG data");
@@ -77,7 +98,7 @@ impl Image {
         out
     }
 
-    /// Saves in the format given by the file extension. PNG takes the fast path.
+    /// Saves the 8-bit side in the format given by the file extension.
     pub fn save(&self, path: &Path) -> Result<()> {
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("png").to_ascii_lowercase();
         let container = match ext.as_str() {
@@ -85,7 +106,7 @@ impl Image {
             "bmp" | "dib" => GUID_ContainerFormatBmp,
             "gif" => GUID_ContainerFormatGif,
             "tif" | "tiff" => GUID_ContainerFormatTiff,
-            _ => return std::fs::write(path, self.to_png()).map_err(Into::into),
+            _ => return std::fs::write(path, self.to_png(png::Compression::Balanced)).map_err(Into::into),
         };
         unsafe {
             let wic = wic_factory()?;

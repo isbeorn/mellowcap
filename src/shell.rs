@@ -2,7 +2,10 @@
 
 use crate::image::Image;
 use crate::settings::tr;
+use std::cell::RefCell;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering::*};
 use windows::ApplicationModel::DataTransfer::*;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
@@ -95,18 +98,25 @@ fn to_dib(img: &Image) -> Vec<u8> {
 /// Clipboard data prepared off the UI thread.
 pub struct ClipImage {
     dib: Vec<u8>,
-    pub png: Vec<u8>,
+    png: Vec<u8>,
 }
 
 impl ClipImage {
     pub fn new(img: &Image) -> Self {
-        Self { dib: to_dib(img), png: img.to_png() }
+        Self { dib: to_dib(img), png: img.to_png(png::Compression::Fast) }
     }
 }
 
-pub fn copy_image(owner: HWND, clip: &ClipImage) -> Result<()> {
-    let png = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    set_clipboard(owner, &[(CF_DIB.0 as u32, &clip.dib), (png, &clip.png)])
+/// `keep` is false for copies the user didn't ask for. They stay out of the clipboard history
+/// and of the clipboard that Windows shares between devices.
+pub fn copy_image(owner: HWND, clip: &ClipImage, keep: bool) -> Result<()> {
+    let format = |name| unsafe { RegisterClipboardFormatW(name) };
+    let mut formats = vec![(CF_DIB.0 as u32, &clip.dib[..]), (format(w!("PNG")), &clip.png)];
+    if !keep {
+        formats.push((format(w!("CanIncludeInClipboardHistory")), &[0; 4]));
+        formats.push((format(w!("CanUploadToCloudClipboard")), &[0; 4]));
+    }
+    set_clipboard(owner, &formats)
 }
 
 pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
@@ -176,6 +186,23 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+thread_local! {
+    /// The last notification and whether it can still be on screen.
+    static TOAST: RefCell<Option<(ToastNotification, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+}
+
+fn notifier() -> Result<ToastNotifier> {
+    ToastNotificationManager::CreateToastNotifierWithId(&AUMID.into())
+}
+
+/// Removes our last notification if it is still on screen, so it doesn't end up in a capture.
+/// Returns true if there was one. Windows needs a moment to remove it.
+pub fn hide_toast() -> bool {
+    TOAST.take().is_some_and(|(toast, visible)| {
+        visible.load(Acquire) && notifier().and_then(|n| n.Hide(&toast)).is_ok()
+    })
+}
+
 /// Shows a notification. Clicking it opens `open` in the editor, also after a restart, because
 /// it activates through the `mellowcap:` protocol.
 pub fn toast(title: &str, body: &str, open: Option<&Path>, image: bool, button: Option<&str>) -> Result<()> {
@@ -201,7 +228,15 @@ pub fn toast(title: &str, body: &str, open: Option<&Path>, image: bool, button: 
     doc.LoadXml(&xml.into())?;
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetTag(h!("snip"))?;
-    ToastNotificationManager::CreateToastNotifierWithId(&AUMID.into())?.Show(&toast)
+    let visible = Arc::new(AtomicBool::new(true));
+    let shown = visible.clone();
+    toast.Dismissed(&TypedEventHandler::new(move |_, _| {
+        shown.store(false, Release);
+        Ok(())
+    }))?;
+    notifier()?.Show(&toast)?;
+    TOAST.set(Some((toast, visible)));
+    Ok(())
 }
 
 /// Recognizes text with the OCR languages installed in Windows. Blocks, so call it on a worker.
@@ -341,7 +376,7 @@ mod tests {
 
     #[test]
     fn dib_is_bottom_up_and_flattens_alpha() {
-        let img = Image { width: 1, height: 2, data: vec![1, 2, 3, 255, 0, 0, 0, 0] };
+        let img = Image { width: 1, height: 2, data: vec![1, 2, 3, 255, 0, 0, 0, 0], hdr: None };
         let dib = to_dib(&img);
         assert_eq!(&dib[40..], &[255, 255, 255, 255, 1, 2, 3, 255]);
     }

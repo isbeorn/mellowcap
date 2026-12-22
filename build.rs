@@ -19,8 +19,10 @@ fn main() {
         ("ps_rgb", "ps_5_0"),
         ("ps_luma", "ps_5_0"),
         ("ps_chroma", "ps_5_0"),
-        ("cs_peak", "cs_5_0"),
-        ("cs_dilate", "cs_5_0"),
+        ("cs_count", "cs_5_0"),
+        ("cs_connect", "cs_5_0"),
+        ("cs_spread", "cs_5_0"),
+        ("cs_spread_diagonal", "cs_5_0"),
         ("cs_smooth", "cs_5_0"),
     ] {
         let entry_z = format!("{entry}\0");

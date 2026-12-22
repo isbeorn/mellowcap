@@ -366,6 +366,8 @@ fn show_banner(text: &str) -> Result<()> {
             Create { class: win::CLASS, title: "Mellowcap", ex: FLOATING, style: WS_POPUP, rect: r, parent: None },
         )?;
         win::dwm_flag(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+        // It may still be visible when the next capture starts.
+        let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
         let theme = Theme::new(app.settings().dark());
         let surface = Surface::new(&gpu, hwnd, w as u32, h as u32, None)?;
         surface.paint(scale, |c| {

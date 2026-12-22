@@ -1,11 +1,13 @@
 //! Video playback for the editor through the Media Foundation media engine, plus trimming
 //! and GIF export.
 
-use crate::gpu::{create_device, texture};
+use crate::gpu::{Gpu, Source, Target, ToneMapper, create_device, srv, texture};
+use crate::hdr::{self, Hdr};
 use crate::image::Image;
 use crate::settings::tr;
 use std::cell::Cell;
 use std::path::Path;
+use windows::Foundation::PropertyValue;
 use windows::Media::MediaProperties::MediaEncodingProfile;
 use windows::Media::Transcoding::MediaTranscoder;
 use windows::Storage::*;
@@ -37,11 +39,17 @@ pub struct Player {
     d3d: ID3D11Device,
     ctx: ID3D11DeviceContext,
     frame: std::cell::RefCell<Option<Frame>>,
+    /// For HDR videos, with the scRGB value of SDR white.
+    tonemapper: Option<(ToneMapper, f32)>,
+    /// The engine has a picture that `update` did not fetch yet.
+    pending: Cell<bool>,
     pub size: Cell<(u32, u32)>,
 }
 
 struct Frame {
     tex: ID3D11Texture2D,
+    /// Receives the frames of HDR videos in scRGB before they are converted into `tex`.
+    light: Option<ID3D11Texture2D>,
     /// The same texture opened on the UI device.
     bitmap: ID2D1Bitmap1,
 }
@@ -51,6 +59,9 @@ impl Player {
         unsafe {
             MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
             let (d3d, ctx) = create_device(None, true)?;
+            // The media engine would show HDR videos far too dark.
+            let tonemapper =
+                if is_hdr(path) { Some((ToneMapper::new(&d3d)?, hdr::usual_white())) } else { None };
             let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -62,12 +73,13 @@ impl Player {
             let notify: IMFMediaEngineNotify = Notify.into();
             attrs.SetUnknown(&MF_MEDIA_ENGINE_CALLBACK, &notify)?;
             attrs.SetUnknown(&MF_MEDIA_ENGINE_DXGI_MANAGER, &manager)?;
-            attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, DXGI_FORMAT_B8G8R8A8_UNORM.0 as u32)?;
+            let format = if tonemapper.is_some() { DXGI_FORMAT_R16G16B16A16_FLOAT } else { DXGI_FORMAT_B8G8R8A8_UNORM };
+            attrs.SetUINT32(&MF_MEDIA_ENGINE_VIDEO_OUTPUT_FORMAT, format.0 as u32)?;
             let factory: IMFMediaEngineClassFactory =
                 CoCreateInstance(&CLSID_MFMediaEngineClassFactory, None, CLSCTX_INPROC_SERVER)?;
             let engine = factory.CreateInstance(0, &attrs)?;
             engine.SetSource(&BSTR::from(path.to_string_lossy().as_ref()))?;
-            Ok(Player { engine, d3d, ctx, frame: Default::default(), size: Cell::new((0, 0)) })
+            Ok(Player { engine, d3d, ctx, frame: Default::default(), tonemapper, pending: Cell::new(false), size: Cell::new((0, 0)) })
         }
     }
 
@@ -75,13 +87,40 @@ impl Player {
         unsafe { self.engine.GetError().is_ok() }
     }
 
+    /// Whether there is a new picture, after opening and seeking also while paused.
+    pub fn poll(&self) -> bool {
+        let mut time = 0;
+        // The safe wrapper hides that S_FALSE means "nothing new". Copying then gives a blank picture.
+        let mut tick = || unsafe { (Interface::vtable(&self.engine).OnVideoStreamTick)(self.engine.as_raw(), &mut time) };
+        let ready = unsafe { self.engine.GetReadyState() } >= MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16;
+        if ready && !self.pending.get() {
+            self.pending.set(tick() == S_OK);
+        }
+        self.pending.get()
+    }
+
+    /// Lets the GPU finish, because the UI device reads the picture without waiting for this one.
+    fn finish(&self) -> Result<()> {
+        unsafe {
+            let desc = D3D11_QUERY_DESC { Query: D3D11_QUERY_EVENT, MiscFlags: 0 };
+            let mut query = None;
+            self.d3d.CreateQuery(&desc, Some(&mut query))?;
+            let query = query.unwrap();
+            self.ctx.End(&query);
+            self.ctx.Flush();
+            let (mut done, began) = (BOOL(0), std::time::Instant::now());
+            while !done.as_bool() && began.elapsed().as_millis() < 50 {
+                std::thread::yield_now();
+                self.ctx.GetData(&query, Some(&raw mut done as *mut _), size_of::<BOOL>() as u32, 0)?;
+            }
+            Ok(())
+        }
+    }
+
     /// Fetches the current picture. Returns true if there is a new one.
     pub fn update(&self, dc: &ID2D1DeviceContext, ui: &ID3D11Device) -> Result<bool> {
         unsafe {
-            if self.engine.GetReadyState() < MF_MEDIA_ENGINE_READY_HAVE_CURRENT_DATA.0 as u16 {
-                return Ok(false);
-            }
-            if self.engine.OnVideoStreamTick().is_err() && self.frame.borrow().is_some() {
+            if !self.poll() {
                 return Ok(false);
             }
             let (mut w, mut h) = (0, 0);
@@ -89,14 +128,24 @@ impl Player {
             if w == 0 || h == 0 {
                 return Ok(false);
             }
+            self.pending.set(false);
             let mut frame = self.frame.borrow_mut();
             if self.size.get() != (w, h) || frame.is_none() {
-                *frame = Some(Frame::new(&self.d3d, ui, dc, w, h)?);
+                *frame = Some(Frame::new(&self.d3d, ui, dc, w, h, self.tonemapper.is_some())?);
                 self.size.set((w, h));
             }
             let area = RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 };
-            self.engine.TransferVideoFrame(&frame.as_ref().unwrap().tex, None, &area, None)?;
-            self.ctx.Flush();
+            let Frame { tex, light, .. } = frame.as_ref().unwrap();
+            self.engine.TransferVideoFrame(light.as_ref().unwrap_or(tex), None, &area, None)?;
+            if let (Some(light), Some((tonemapper, white))) = (light, &self.tonemapper) {
+                let mut rtv = None;
+                self.d3d.CreateRenderTargetView(tex, None, Some(&mut rtv))?;
+                let source = Source { view: &srv(&self.d3d, light)?, x: 0, y: 0, w, h, white: Some(*white) };
+                // Follows changes slowly during playback, like recordings do.
+                let adapt = if self.is_playing() { 0.12 } else { 1.0 };
+                tonemapper.convert(&self.d3d, &self.ctx, source, Target::Rgb(&rtv.unwrap()), (w, h), adapt)?;
+            }
+            self.finish()?;
             Ok(true)
         }
     }
@@ -151,14 +200,16 @@ impl Drop for Player {
 }
 
 impl Frame {
-    fn new(d3d: &ID3D11Device, ui: &ID3D11Device, dc: &ID2D1DeviceContext, w: u32, h: u32) -> Result<Frame> {
+    fn new(d3d: &ID3D11Device, ui: &ID3D11Device, dc: &ID2D1DeviceContext, w: u32, h: u32, hdr: bool) -> Result<Frame> {
         unsafe {
+            let bind = D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE;
+            let light = if hdr { Some(texture(d3d, w, h, DXGI_FORMAT_R16G16B16A16_FLOAT, bind)?) } else { None };
             let probe = texture(d3d, 1, 1, DXGI_FORMAT_B8G8R8A8_UNORM, D3D11_BIND_SHADER_RESOURCE)?;
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             probe.GetDesc(&mut desc);
             desc.Width = w;
             desc.Height = h;
-            desc.BindFlags = (D3D11_BIND_RENDER_TARGET | D3D11_BIND_SHADER_RESOURCE).0 as u32;
+            desc.BindFlags = bind.0 as u32;
             desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED.0 as u32;
             let mut tex = None;
             d3d.CreateTexture2D(&desc, None, Some(&mut tex))?;
@@ -176,10 +227,28 @@ impl Frame {
                 dpiY: 96.0,
                 ..Default::default()
             };
-            Ok(Frame { tex, bitmap: dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))? })
+            Ok(Frame { tex, light, bitmap: dc.CreateBitmapFromDxgiSurface(&surface, Some(&props))? })
         }
     }
 }
+
+/// Whether the video is in BT.2020 PQ, like our own HDR recordings.
+pub fn is_hdr(path: &Path) -> bool {
+    let transfer = || unsafe {
+        let reader = MFCreateSourceReaderFromURL(&HSTRING::from(path), None)?;
+        reader.GetNativeMediaType(VIDEO, 0)?.GetUINT32(&MF_MT_TRANSFER_FUNCTION)
+    };
+    unsafe {
+        let started = MFStartup(MF_VERSION, MFSTARTUP_FULL).is_ok();
+        let hdr = transfer().is_ok_and(|t| t == MFVideoTransFunc_2084.0 as u32);
+        if started {
+            let _ = MFShutdown();
+        }
+        hdr
+    }
+}
+
+const VIDEO: u32 = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
 
 /// Length in seconds.
 #[cfg(test)]
@@ -199,6 +268,19 @@ pub fn trim(src: &Path, dst: &Path, from: f64, to: f64) -> Result<()> {
     let video = profile.Video()?;
     let wanted = crate::recorder::bitrate(video.Width()?, video.Height()?);
     video.SetBitrate(video.Bitrate()?.max(wanted))?;
+    if is_hdr(src) {
+        // The profile of the source misses these. 2 stands for 10 bits in both HEVC and AV1.
+        video.SetProfileId(2)?;
+        let properties = video.Properties()?;
+        for (key, value) in [
+            (MF_MT_VIDEO_PRIMARIES, MFVideoPrimaries_BT2020.0),
+            (MF_MT_TRANSFER_FUNCTION, MFVideoTransFunc_2084.0),
+            (MF_MT_YUV_MATRIX, MFVideoTransferMatrix_BT2020_10.0),
+            (MF_MT_VIDEO_NOMINAL_RANGE, MFNominalRange_16_235.0),
+        ] {
+            properties.Insert(key, &PropertyValue::CreateUInt32(value as u32)?)?;
+        }
+    }
     let transcoder = MediaTranscoder::new()?;
     transcoder.SetHardwareAccelerationEnabled(true)?;
     transcoder.SetTrimStartTime(ticks(from))?;
@@ -223,15 +305,18 @@ pub fn export_gif(src: &Path, dst: &Path, high: bool) -> Result<()> {
         let attrs = attrs.unwrap();
         attrs.SetUINT32(&MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, 1)?;
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src), &attrs)?;
-        let stream = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+        let stream = VIDEO;
+        // Windows would tint HDR videos on the way to RGB.
+        let hdr = if is_hdr(src) { Some((Gpu::new()?, hdr::usual_white())) } else { None };
         let native = reader.GetNativeMediaType(stream, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = ((native >> 32) as u32, native as u32);
         let f = (max_side as f64 / w.max(h) as f64).min(1.0);
         let (gw, gh) = (((w as f64 * f) as u32).max(1), ((h as f64 * f) as u32).max(1));
         let want = MFCreateMediaType()?;
         want.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)?;
-        want.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_RGB32)?;
+        want.SetGUID(&MF_MT_SUBTYPE, if hdr.is_some() { &MFVideoFormat_P010 } else { &MFVideoFormat_RGB32 })?;
         reader.SetCurrentMediaType(stream, None, &want)?;
+        let pitch = reader.GetCurrentMediaType(stream)?.GetUINT32(&MF_MT_DEFAULT_STRIDE).unwrap_or(w * 2);
 
         let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let file = wic.CreateStream()?;
@@ -290,7 +375,11 @@ pub fn export_gif(src: &Path, dst: &Path, high: bool) -> Result<()> {
                 }
                 write(img, time - t)?;
             }
-            pending = Some((time, read_rgb32(&sample, w, h)?));
+            let img = match &hdr {
+                Some((gpu, white)) => read_p010(&sample, pitch as usize, gpu, *white, w, h)?,
+                None => read_rgb32(&sample, w, h)?,
+            };
+            pending = Some((time, img));
         }
         if let Some((t, img)) = &pending {
             write(img, (end - t).max(step))?;
@@ -311,6 +400,17 @@ fn bytes_variant(bytes: &[u8]) -> PROPVARIANT {
         inner.vt = windows::Win32::System::Variant::VARENUM(0x1011);
         inner.Anonymous.caub = CAUB { cElems: bytes.len() as u32, pElems: p };
         v
+    }
+}
+
+fn read_p010(sample: &IMFSample, pitch: usize, gpu: &Gpu, white: f32, w: u32, h: u32) -> Result<Image> {
+    unsafe {
+        let buffer = sample.ConvertToContiguousBuffer()?;
+        let (mut p, mut len) = (std::ptr::null_mut(), 0);
+        buffer.Lock(&mut p, None, Some(&mut len))?;
+        let data = hdr::from_p010(std::slice::from_raw_parts(p, len as usize), pitch, (w, h));
+        buffer.Unlock()?;
+        hdr::to_sdr(gpu, (w, h), &Hdr { white, data })
     }
 }
 
