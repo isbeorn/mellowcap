@@ -3,6 +3,7 @@ name = "mellowcap"
 version = "0.1.0"
 edition = "2024"
 description = "HDR-correct snipping tool for Windows"
+license = "MIT"
 
 [dependencies]
 windows-core = "0.62.2"

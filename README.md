@@ -32,3 +32,7 @@ Mellowcap then takes over these Snipping Tool shortcuts:
 If a window that runs as administrator has focus, the shortcuts still open Snipping Tool. Click the Mellowcap tray icon instead.
 
 To uninstall Mellowcap, open **Settings > Apps > Installed apps** and remove it. The shortcuts then open Snipping Tool again.
+
+## License
+
+Mellowcap is available under the [MIT License](LICENSE).
