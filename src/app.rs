@@ -335,6 +335,7 @@ impl App {
 
     pub fn editor_closed(&self, hwnd: HWND) {
         self.editors.borrow_mut().retain(|e| e.hwnd() != hwnd);
+        self.trim_soon();
     }
 
     // --- taking a snip ---------------------------------------------------------------------
@@ -399,8 +400,13 @@ impl App {
         }
     }
 
-    fn finished(self: &Rc<Self>, outcome: Outcome, origin: Origin) {
+    /// Frees memory once nothing was captured or closed for a while.
+    fn trim_soon(&self) {
         unsafe { SetTimer(Some(self.hwnd()), TIMER_TRIM, 5000, None) };
+    }
+
+    fn finished(self: &Rc<Self>, outcome: Outcome, origin: Origin) {
+        self.trim_soon();
         match outcome {
             Outcome::Cancel => {
                 if origin == Origin::Editor {
@@ -533,6 +539,7 @@ impl App {
     /// Called by the recording controls when the file is complete or was discarded.
     pub fn recording_done(self: &Rc<Self>, result: std::result::Result<Option<PathBuf>, String>) {
         self.hud.borrow_mut().take();
+        self.trim_soon();
         if self.quitting.get() {
             return;
         }
@@ -621,10 +628,10 @@ impl Handler for App {
                 }
             }
             WM_TIMER if wp.0 == TIMER_TRIM => {
-                // Restarted by every snip, so this only runs once things are quiet.
+                // Restarted by every snip and closed window, so this only runs once things are quiet.
                 if self.overlay.try_borrow().is_ok_and(|o| o.is_none()) {
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_TRIM) };
-                    self.gpu.borrow().trim();
+                    Gpu::trim(&mut self.gpu.borrow_mut());
                 }
             }
             WM_COPYDATA => {

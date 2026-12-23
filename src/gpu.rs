@@ -1,6 +1,7 @@
 //! Shared D3D11 / Direct2D / DirectComposition devices and the HDR to SDR converter.
 
 use crate::image::{Image, rows};
+use std::rc::Rc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -66,8 +67,21 @@ impl Gpu {
         }
     }
 
-    /// Gives memory back that drivers and Direct2D keep for reuse.
-    pub fn trim(&self) {
+    /// Gives memory back that drivers, Direct2D and DirectComposition keep for reuse.
+    pub fn trim(gpu: &mut Rc<Gpu>) {
+        // DirectComposition keeps the surfaces of closed windows. All of our windows hold a
+        // reference, so there are none if this one is unique.
+        if let Some(gpu) = Rc::get_mut(gpu)
+            && let Ok(device) = gpu.d3d.cast::<IDXGIDevice>()
+            && let Ok(new) = unsafe { DCompositionCreateDevice(&device) }
+        {
+            gpu.dcomp = new;
+        }
+        gpu.tonemapper.grid.borrow_mut().take();
+        gpu.release();
+    }
+
+    fn release(&self) {
         unsafe {
             self.d2d.ClearResources(0);
             self.ctx.ClearState();
