@@ -135,7 +135,7 @@ fn output_size(w: u32, h: u32) -> (u32, u32) {
 
 /// Upper limit in bits per second. Quiet content needs far less and the file stays small.
 pub fn bitrate(w: u32, h: u32) -> u32 {
-    (w as u64 * h as u64 * FPS as u64 / 12).clamp(4_000_000, 60_000_000) as u32
+    (w as u64 * h as u64 * FPS as u64 / 9).clamp(4_000_000, 60_000_000) as u32
 }
 
 fn pack(hi: u32, lo: u32) -> u64 {
@@ -237,7 +237,14 @@ fn create_writer(path: &Path, manager: &IMFDXGIDeviceManager, w: u32, h: u32, co
         out.SetUINT32(&MF_MT_MPEG2_PROFILE, codec.profile)?;
         let video = sink.AddStream(&out)?;
         let input = video_type(if codec.hdr { &MFVideoFormat_P010 } else { &MFVideoFormat_NV12 })?;
-        sink.SetInputMediaType(video, &input, None)?;
+        // Spends the bits where the picture needs them. By default, encoders waste many on simple
+        // pictures, and the quality drops with every key frame.
+        let mut encoding = None;
+        MFCreateAttributes(&mut encoding, 1)?;
+        let encoding = encoding.unwrap();
+        let mode = eAVEncCommonRateControlMode_UnconstrainedVBR.0 as u32;
+        encoding.SetUINT32(&CODECAPI_AVEncCommonRateControlMode, mode)?;
+        sink.SetInputMediaType(video, &input, &encoding).or_else(|_| sink.SetInputMediaType(video, &input, None))?;
 
         let audio_type = |subtype: &GUID, bytes: u32| -> Result<IMFMediaType> {
             let t = MFCreateMediaType()?;
