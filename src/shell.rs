@@ -103,7 +103,7 @@ pub struct ClipImage {
 
 impl ClipImage {
     pub fn new(img: &Image) -> Self {
-        Self { dib: to_dib(img), png: img.to_png(png::Compression::Fast) }
+        Self { dib: to_dib(img), png: img.to_png(true) }
     }
 }
 

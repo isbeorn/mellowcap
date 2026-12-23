@@ -78,7 +78,8 @@ impl Image {
         self.data.chunks_exact(4).all(|p| p[3] == 255)
     }
 
-    pub fn to_png(&self, compression: png::Compression) -> Vec<u8> {
+    /// A PNG file. `fast` is for the clipboard, where time counts more than size.
+    pub fn to_png(&self, fast: bool) -> Vec<u8> {
         let opaque = self.is_opaque();
         let mut raw = Vec::with_capacity(self.data.len());
         if opaque {
@@ -90,10 +91,16 @@ impl Image {
         let mut enc = png::Encoder::new(&mut out, self.width, self.height);
         enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
         enc.set_depth(png::BitDepth::Eight);
-        enc.set_compression(compression);
+        enc.set_compression(png::Compression::Fast);
         enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let mut writer = enc.write_header().expect("PNG header");
-        writer.write_image_data(&raw).expect("PNG data");
+        if fast {
+            writer.write_image_data(&raw).expect("PNG data");
+        } else {
+            let bpp = if opaque { 3 } else { 4 };
+            let data = crate::deflate::idat(&raw, self.width as usize * bpp, bpp);
+            writer.write_chunk(png::chunk::IDAT, &data).expect("PNG data");
+        }
         writer.finish().expect("PNG trailer");
         out
     }
@@ -106,7 +113,7 @@ impl Image {
             "bmp" | "dib" => GUID_ContainerFormatBmp,
             "gif" => GUID_ContainerFormatGif,
             "tif" | "tiff" => GUID_ContainerFormatTiff,
-            _ => return std::fs::write(path, self.to_png(png::Compression::Balanced)).map_err(Into::into),
+            _ => return std::fs::write(path, self.to_png(false)).map_err(Into::into),
         };
         unsafe {
             let wic = wic_factory()?;

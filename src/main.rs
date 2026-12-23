@@ -3,6 +3,7 @@
 mod annot;
 mod app;
 mod capture;
+mod deflate;
 mod editor;
 mod gpu;
 mod hdr;

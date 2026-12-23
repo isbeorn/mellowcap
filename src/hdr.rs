@@ -151,14 +151,13 @@ fn to_png(img: &Image, hdr: &Hdr) -> Vec<u8> {
     let mut enc = png::Encoder::new(&mut out, img.width, img.height);
     enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
     enc.set_depth(png::BitDepth::Sixteen);
-    enc.set_compression(png::Compression::Balanced);
     enc.add_text_chunk(WHITE_KEY.into(), (hdr.white * 80.0).to_string()).expect("PNG text");
     let mut writer = enc.write_header().expect("PNG header");
     writer.write_chunk(png::chunk::cICP, &CICP).expect("PNG colours");
     // Lets viewers fit the picture to their display. The average brightness is 0 for unknown.
     let light = [((peak * 10000.0) as u32).to_be_bytes(), [0; 4]].concat();
     writer.write_chunk(png::chunk::cLLI, &light).expect("PNG light level");
-    writer.write_image_data(&raw).expect("PNG data");
+    writer.write_chunk(png::chunk::IDAT, &crate::deflate::idat(&raw, w * channels * 2, channels * 2)).expect("PNG data");
     writer.finish().expect("PNG trailer");
     out
 }
