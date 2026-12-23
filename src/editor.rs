@@ -599,7 +599,7 @@ impl Editor {
                 let clip = ClipImage::new(&img);
                 app::run_on_ui(move || {
                     if let Some(a) = app::app()
-                        && let Err(e) = shell::copy_image(a.hwnd(), &clip, announce)
+                        && let Err(e) = shell::copy_image(a.hwnd(), clip, announce)
                     {
                         crate::log!("copy failed: {e}");
                     }

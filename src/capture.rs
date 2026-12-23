@@ -285,9 +285,10 @@ impl Frame {
         gpu.to_sdr(Source { view: &self.view, x, y, w, h, white: Some(self.monitor.white) })
     }
 
-    /// Reads a region with its original brightness. `None` if SDR can hold all of it.
+    /// Reads the region that `read_sdr` just converted with its original brightness. `None` if
+    /// SDR can hold all of it.
     fn read_hdr(&self, gpu: &Gpu, x: i32, y: i32, w: u32, h: u32) -> Result<Option<Arc<Hdr>>> {
-        if !self.float {
+        if !self.float || !gpu.exceeds_sdr()? {
             return Ok(None);
         }
         let white = self.monitor.white;

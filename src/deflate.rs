@@ -10,21 +10,32 @@ const BLOCK: usize = 1 << 20;
 const LEVEL: u32 = 5;
 const ADLER: u32 = 65521;
 
-/// Filters and compresses `raw`, which has `row` bytes per row and `bpp` bytes per pixel. The
-/// result is the content of the IDAT chunk.
-pub fn idat(raw: &[u8], row: usize, bpp: usize) -> Vec<u8> {
-    let rows = BLOCK.div_ceil(row);
-    let blocks = raw.len().div_ceil(rows * row);
+/// Filters and compresses a picture with `row` bytes per row and `bpp` bytes per pixel. `fill`
+/// writes a row of it, so that no copy of the whole picture is needed. The result is the
+/// content of the IDAT chunk.
+pub fn idat(height: usize, row: usize, bpp: usize, fill: impl Fn(usize, &mut [u8]) + Sync) -> Vec<u8> {
+    let rows = BLOCK.div_ceil(row).min(height);
+    let blocks = height.div_ceil(rows);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)).min(blocks);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();
+        // Starts with the row above the block, which the filters refer to.
+        let mut raw = vec![0; (rows + 1) * row];
         loop {
             let i = next.fetch_add(1, Relaxed);
             if i >= blocks {
                 return done;
             }
-            let data = filter(raw, i * rows..((i + 1) * rows).min(raw.len() / row), row, bpp);
+            let (first, last) = (i * rows, ((i + 1) * rows).min(height));
+            for (y, out) in (first..=last).zip(raw.chunks_exact_mut(row)) {
+                if y > 0 {
+                    fill(y - 1, out);
+                } else {
+                    out.fill(0);
+                }
+            }
+            let data = filter(&raw[..(last - first + 1) * row], row, bpp);
             done.push((i, adler32(&data), data.len(), deflate(&data, i + 1 == blocks)));
         }
     };
@@ -65,15 +76,13 @@ fn deflate(data: &[u8], last: bool) -> Vec<u8> {
     }
 }
 
-/// Puts the filter in front of each row that leaves the smallest differences.
-fn filter(raw: &[u8], rows: std::ops::Range<usize>, row: usize, bpp: usize) -> Vec<u8> {
-    let mut out = Vec::with_capacity(rows.len() * (row + 1));
-    let zeros = vec![0; row];
+/// Filters all rows but the first with whatever leaves the smallest differences.
+fn filter(raw: &[u8], row: usize, bpp: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + raw.len() / row);
     let mut line = vec![0; row];
     let mut best = vec![0; row];
-    for y in rows {
-        let current = &raw[y * row..][..row];
-        let above = if y > 0 { &raw[(y - 1) * row..][..row] } else { &zeros };
+    for y in 1..raw.len() / row {
+        let (above, current) = raw[(y - 1) * row..(y + 1) * row].split_at(row);
         let mut smallest = (u64::MAX, 0);
         for kind in 0..5 {
             apply(kind, current, above, bpp, &mut line);
@@ -187,7 +196,8 @@ fn files_keep_every_pixel() {
             encoder.set_color(color);
             encoder.set_depth(depth);
             let mut writer = encoder.write_header().unwrap();
-            writer.write_chunk(png::chunk::IDAT, &idat(&raw, row, bpp)).unwrap();
+            let data = idat(h, row, bpp, |y, out| out.copy_from_slice(&raw[y * row..][..row]));
+            writer.write_chunk(png::chunk::IDAT, &data).unwrap();
             writer.finish().unwrap();
 
             let mut reader = png::Decoder::new(std::io::Cursor::new(&file)).read_info().unwrap();

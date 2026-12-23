@@ -1,6 +1,6 @@
 //! Clipboard, toasts, OCR, sharing and other hand-offs to Windows.
 
-use crate::image::Image;
+use crate::image::{Image, rows};
 use crate::settings::tr;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -27,17 +27,37 @@ use windows::core::*;
 
 pub const AUMID: &str = "Mellowcap.SnippingTool";
 
-fn global(bytes: &[u8]) -> Result<HANDLE> {
-    unsafe {
-        let h = GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))?;
-        let p = GlobalLock(h) as *mut u8;
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), p, bytes.len());
-        let _ = GlobalUnlock(h);
-        Ok(HANDLE(h.0))
+/// Memory for the clipboard, which takes it over.
+struct Global(HGLOBAL);
+
+unsafe impl Send for Global {}
+
+impl Global {
+    fn new(len: usize, write: impl FnOnce(&mut [u8])) -> Result<Self> {
+        unsafe {
+            let memory = Self(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len.max(1))?);
+            let p = GlobalLock(memory.0) as *mut u8;
+            if p.is_null() {
+                return Err(Error::from_thread());
+            }
+            write(std::slice::from_raw_parts_mut(p, len));
+            let _ = GlobalUnlock(memory.0);
+            Ok(memory)
+        }
+    }
+
+    fn from(bytes: &[u8]) -> Result<Self> {
+        Self::new(bytes.len(), |out| out.copy_from_slice(bytes))
     }
 }
 
-fn set_clipboard(owner: HWND, formats: &[(u32, &[u8])]) -> Result<()> {
+impl Drop for Global {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalFree(Some(self.0)) };
+    }
+}
+
+fn set_clipboard(owner: HWND, formats: Vec<(u32, Global)>) -> Result<()> {
     unsafe {
         // Another application may hold the clipboard for a moment.
         let mut tries = 0;
@@ -50,12 +70,9 @@ fn set_clipboard(owner: HWND, formats: &[(u32, &[u8])]) -> Result<()> {
         }
         let result = (|| {
             EmptyClipboard()?;
-            for (format, bytes) in formats {
-                let h = global(bytes)?;
-                if let Err(e) = SetClipboardData(*format, Some(h)) {
-                    let _ = GlobalFree(Some(HGLOBAL(h.0)));
-                    return Err(e);
-                }
+            for (format, memory) in formats {
+                SetClipboardData(format, Some(HANDLE(memory.0.0)))?;
+                std::mem::forget(memory);
             }
             Ok(())
         })();
@@ -65,7 +82,7 @@ fn set_clipboard(owner: HWND, formats: &[(u32, &[u8])]) -> Result<()> {
 }
 
 /// Bottom-up 32-bit DIB. Transparent areas become white because DIB consumers ignore alpha.
-fn to_dib(img: &Image) -> Vec<u8> {
+fn write_dib(img: &Image, out: &mut [u8]) {
     let header = BITMAPINFOHEADER {
         biSize: size_of::<BITMAPINFOHEADER>() as u32,
         biWidth: img.width as i32,
@@ -76,52 +93,57 @@ fn to_dib(img: &Image) -> Vec<u8> {
         biSizeImage: img.data.len() as u32,
         ..Default::default()
     };
-    let mut out = Vec::with_capacity(size_of::<BITMAPINFOHEADER>() + img.data.len());
-    out.extend_from_slice(unsafe {
-        std::slice::from_raw_parts((&raw const header).cast::<u8>(), size_of::<BITMAPINFOHEADER>())
-    });
+    let (head, pixels) = out.split_at_mut(size_of::<BITMAPINFOHEADER>());
+    head.copy_from_slice(unsafe { std::slice::from_raw_parts((&raw const header).cast(), size_of::<BITMAPINFOHEADER>()) });
     let opaque = img.is_opaque();
-    for row in img.data.chunks_exact(img.stride()).rev() {
+    rows(pixels, img.stride(), |y, out| {
+        let row = &img.data[(img.height as usize - 1 - y) * img.stride()..][..img.stride()];
         if opaque {
-            out.extend_from_slice(row);
-        } else {
-            for p in row.chunks_exact(4) {
-                let a = p[3] as u32;
-                let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
-                out.extend_from_slice(&[mix(p[0]), mix(p[1]), mix(p[2]), 255]);
-            }
+            return out.copy_from_slice(row);
         }
-    }
-    out
+        for (o, p) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
+            let a = p[3] as u32;
+            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
+            o.copy_from_slice(&[mix(p[0]), mix(p[1]), mix(p[2]), 255]);
+        }
+    });
+}
+
+fn dib_size(img: &Image) -> usize {
+    size_of::<BITMAPINFOHEADER>() + img.data.len()
 }
 
 /// Clipboard data prepared off the UI thread.
 pub struct ClipImage {
-    dib: Vec<u8>,
-    png: Vec<u8>,
+    dib: Result<Global>,
+    png: Result<Global>,
 }
 
 impl ClipImage {
     pub fn new(img: &Image) -> Self {
-        Self { dib: to_dib(img), png: img.to_png(true) }
+        std::thread::scope(|s| {
+            let png = s.spawn(|| Global::from(&img.to_png(true)));
+            let dib = Global::new(dib_size(img), |out| write_dib(img, out));
+            Self { dib, png: png.join().expect("PNG encoder") }
+        })
     }
 }
 
 /// `keep` is false for copies the user didn't ask for. They stay out of the clipboard history
 /// and of the clipboard that Windows shares between devices.
-pub fn copy_image(owner: HWND, clip: &ClipImage, keep: bool) -> Result<()> {
+pub fn copy_image(owner: HWND, clip: ClipImage, keep: bool) -> Result<()> {
     let format = |name| unsafe { RegisterClipboardFormatW(name) };
-    let mut formats = vec![(CF_DIB.0 as u32, &clip.dib[..]), (format(w!("PNG")), &clip.png)];
+    let mut formats = vec![(CF_DIB.0 as u32, clip.dib?), (format(w!("PNG")), clip.png?)];
     if !keep {
-        formats.push((format(w!("CanIncludeInClipboardHistory")), &[0; 4]));
-        formats.push((format(w!("CanUploadToCloudClipboard")), &[0; 4]));
+        formats.push((format(w!("CanIncludeInClipboardHistory")), Global::from(&[0; 4])?));
+        formats.push((format(w!("CanUploadToCloudClipboard")), Global::from(&[0; 4])?));
     }
-    set_clipboard(owner, &formats)
+    set_clipboard(owner, formats)
 }
 
 pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    set_clipboard(owner, &[(CF_UNICODETEXT.0 as u32, &bytes)])
+    set_clipboard(owner, vec![(CF_UNICODETEXT.0 as u32, Global::from(&bytes)?)])
 }
 
 pub fn clipboard_text(owner: HWND) -> Option<String> {
@@ -150,7 +172,7 @@ pub fn copy_file(owner: HWND, path: &Path) -> Result<()> {
     let mut bytes =
         unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), size_of::<DROPFILES>()) }.to_vec();
     bytes.extend(path.to_string_lossy().encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
-    set_clipboard(owner, &[(CF_HDROP.0 as u32, &bytes)])
+    set_clipboard(owner, vec![(CF_HDROP.0 as u32, Global::from(&bytes)?)])
 }
 
 fn xml_escape(s: &str) -> String {
@@ -377,7 +399,8 @@ mod tests {
     #[test]
     fn dib_is_bottom_up_and_flattens_alpha() {
         let img = Image { width: 1, height: 2, data: vec![1, 2, 3, 255, 0, 0, 0, 0], hdr: None };
-        let dib = to_dib(&img);
+        let mut dib = vec![0; dib_size(&img)];
+        write_dib(&img, &mut dib);
         assert_eq!(&dib[40..], &[255, 255, 255, 255, 1, 2, 3, 255]);
     }
 }

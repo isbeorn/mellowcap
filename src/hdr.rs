@@ -2,11 +2,13 @@
 //! files that hold it.
 
 use crate::capture;
+use crate::deflate::idat;
 use crate::gpu::{Gpu, Source, srv};
-use crate::image::Image;
+use crate::image::{Image, rows};
 use crate::settings;
 use crate::ui::srgb_to_linear;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use windows::Win32::Graphics::Direct3D11::*;
@@ -103,18 +105,6 @@ pub fn from_sdr(img: &Image, white: f32) -> Vec<u16> {
     img.data.chunks_exact(4).flat_map(|p| [table[p[2] as usize], table[p[1] as usize], table[p[0] as usize], 0]).collect()
 }
 
-/// Runs `f` for every row of `out` on several threads.
-fn rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8));
-    let block = (out.len() / row).div_ceil(threads).max(1);
-    std::thread::scope(|s| {
-        for (i, part) in out.chunks_mut(block * row).enumerate() {
-            let f = &f;
-            s.spawn(move || part.chunks_mut(row).enumerate().for_each(|(y, r)| f(i * block + y, r)));
-        }
-    });
-}
-
 /// A 16-bit PNG in BT.2020 PQ with absolute brightness. The samples have 12 significant bits,
 /// more than eyes can tell apart, because the zeros below make the file a third smaller.
 fn to_png(img: &Image, hdr: &Hdr) -> Vec<u8> {
@@ -126,28 +116,32 @@ fn to_png(img: &Image, hdr: &Hdr) -> Vec<u8> {
     let opaque = img.is_opaque();
     let channels = if opaque { 3 } else { 4 };
     let (w, h) = (img.width as usize, img.height as usize);
-    let mut raw = vec![0u8; w * h * channels * 2];
-    rows(&mut raw, w * channels * 2, |y, row| {
+    let brightest = AtomicU16::new(0);
+    let data = idat(h, w * channels * 2, channels * 2, |y, row| {
         let i = y * w * 4;
         let source = hdr.data[i..i + w * 4].chunks_exact(4).zip(img.data[i..i + w * 4].chunks_exact(4));
+        let mut most = 0;
         for (out, (p, sdr)) in row.chunks_exact_mut(channels * 2).zip(source) {
             // Nothing may stay behind in transparent areas.
             if sdr[3] == 0 {
+                out.fill(0);
                 continue;
             }
             let c = bt709_to_bt2020([from_half(p[0]), from_half(p[1]), from_half(p[2])]);
             for (o, v) in out.chunks_exact_mut(2).zip(c) {
-                o.copy_from_slice(&samples[to_half(v.max(0.0) * 80.0) as usize].to_be_bytes());
+                let sample = samples[to_half(v.max(0.0) * 80.0) as usize];
+                most = most.max(sample);
+                o.copy_from_slice(&sample.to_be_bytes());
             }
             if !opaque {
                 out[6..8].copy_from_slice(&[sdr[3]; 2]);
             }
         }
+        brightest.fetch_max(most, Relaxed);
     });
-    let brightest = raw.chunks_exact(channels * 2).flat_map(|p| p[..6].as_chunks::<2>().0).copied().map(u16::from_be_bytes).max();
-    let peak = pq_to_nits(brightest.unwrap_or(0) as f32 / 65535.0);
+    let peak = pq_to_nits(brightest.into_inner() as f32 / 65535.0);
 
-    let mut out = Vec::with_capacity(raw.len() / 4 + 1024);
+    let mut out = Vec::with_capacity(data.len() + 1024);
     let mut enc = png::Encoder::new(&mut out, img.width, img.height);
     enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
     enc.set_depth(png::BitDepth::Sixteen);
@@ -157,7 +151,7 @@ fn to_png(img: &Image, hdr: &Hdr) -> Vec<u8> {
     // Lets viewers fit the picture to their display. The average brightness is 0 for unknown.
     let light = [((peak * 10000.0) as u32).to_be_bytes(), [0; 4]].concat();
     writer.write_chunk(png::chunk::cLLI, &light).expect("PNG light level");
-    writer.write_chunk(png::chunk::IDAT, &crate::deflate::idat(&raw, w * channels * 2, channels * 2)).expect("PNG data");
+    writer.write_chunk(png::chunk::IDAT, &data).expect("PNG data");
     writer.finish().expect("PNG trailer");
     out
 }

@@ -1,5 +1,6 @@
 //! CPU-side images: compositing, PNG encoding and WIC decoding/encoding.
 
+use crate::deflate::idat;
 use crate::hdr::Hdr;
 use std::path::Path;
 use std::sync::Arc;
@@ -36,6 +37,21 @@ pub fn blit<T: Copy>(dst: &mut [T], to: (u32, u32), src: &[T], from: (u32, u32),
         let d = (dy as usize * to.0 as usize + x0 as usize) * 4;
         dst[d..d + n].copy_from_slice(&src[s..s + n]);
     }
+}
+
+/// Runs `f` for every row of `out`, on several threads if there is enough to do.
+pub fn rows<T: Send>(out: &mut [T], row: usize, f: impl Fn(usize, &mut [T]) + Sync) {
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)).min(size_of_val(out) >> 20);
+    if threads < 2 {
+        return out.chunks_mut(row).enumerate().for_each(|(y, r)| f(y, r));
+    }
+    let block = (out.len() / row).div_ceil(threads);
+    std::thread::scope(|s| {
+        for (i, part) in out.chunks_mut(block * row).enumerate() {
+            let f = &f;
+            s.spawn(move || part.chunks_mut(row).enumerate().for_each(|(y, r)| f(i * block + y, r)));
+        }
+    });
 }
 
 impl Image {
@@ -81,13 +97,17 @@ impl Image {
     /// A PNG file. `fast` is for the clipboard, where time counts more than size.
     pub fn to_png(&self, fast: bool) -> Vec<u8> {
         let opaque = self.is_opaque();
-        let mut raw = Vec::with_capacity(self.data.len());
-        if opaque {
-            raw.extend(self.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0]]));
-        } else {
-            raw.extend(self.data.chunks_exact(4).flat_map(|p| [p[2], p[1], p[0], p[3]]));
-        }
-        let mut out = Vec::with_capacity(raw.len() / 4 + 1024);
+        let bpp = if opaque { 3 } else { 4 };
+        let convert = |y: usize, out: &mut [u8]| {
+            let row = self.data[y * self.stride()..].chunks_exact(4);
+            if opaque {
+                out.as_chunks_mut().0.iter_mut().zip(row).for_each(|(o, p)| *o = [p[2], p[1], p[0]]);
+            } else {
+                out.as_chunks_mut().0.iter_mut().zip(row).for_each(|(o, p)| *o = [p[2], p[1], p[0], p[3]]);
+            }
+        };
+        let (w, h) = (self.width as usize, self.height as usize);
+        let mut out = Vec::with_capacity(self.data.len() / 4 + 1024);
         let mut enc = png::Encoder::new(&mut out, self.width, self.height);
         enc.set_color(if opaque { png::ColorType::Rgb } else { png::ColorType::Rgba });
         enc.set_depth(png::BitDepth::Eight);
@@ -95,11 +115,11 @@ impl Image {
         enc.set_source_srgb(png::SrgbRenderingIntent::Perceptual);
         let mut writer = enc.write_header().expect("PNG header");
         if fast {
+            let mut raw = vec![0; w * h * bpp];
+            rows(&mut raw, w * bpp, convert);
             writer.write_image_data(&raw).expect("PNG data");
         } else {
-            let bpp = if opaque { 3 } else { 4 };
-            let data = crate::deflate::idat(&raw, self.width as usize * bpp, bpp);
-            writer.write_chunk(png::chunk::IDAT, &data).expect("PNG data");
+            writer.write_chunk(png::chunk::IDAT, &idat(h, w * bpp, bpp, convert)).expect("PNG data");
         }
         writer.finish().expect("PNG trailer");
         out

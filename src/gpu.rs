@@ -1,6 +1,6 @@
 //! Shared D3D11 / Direct2D / DirectComposition devices and the HDR to SDR converter.
 
-use crate::image::Image;
+use crate::image::{Image, rows};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Direct3D::*;
@@ -102,8 +102,18 @@ impl Gpu {
         self.read_bgra(&out, 0, 0, size.0, size.1)
     }
 
+    /// Whether the picture that `to_sdr` converted last may have content for `hdr::has_content`.
+    /// Finding out here saves reading all of it.
+    pub fn exceeds_sdr(&self) -> Result<bool> {
+        let view = self.tonemapper.grid.borrow().as_ref().map(|g| g.global.0.clone()).ok_or_else(Error::empty)?;
+        let tex = unsafe { view.GetResource()? }.cast()?;
+        let bytes: Vec<u8> = self.read(&tex, DXGI_FORMAT_R32_UINT, 0, 0, 2, 1)?;
+        // Slightly less than 1.01 because the exact limit is rounded.
+        Ok(f32::from_le_bytes([bytes[4], bytes[5], bytes[6], bytes[7]]) > 1.005)
+    }
+
     /// Reads a region of a texture whose format has four values of type `T` per pixel.
-    pub fn read<T: Copy>(
+    pub fn read<T: Copy + Default + Send>(
         &self,
         tex: &ID3D11Texture2D,
         format: DXGI_FORMAT,
@@ -132,12 +142,15 @@ impl Gpu {
             let mut map = D3D11_MAPPED_SUBRESOURCE::default();
             self.ctx.Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut map))?;
             let row = w as usize * 4;
-            let mut data = Vec::with_capacity(row * h as usize);
-            for y in 0..h as usize {
-                let src = (map.pData as *const u8).add(y * map.RowPitch as usize);
-                data.extend_from_slice(std::slice::from_raw_parts(src.cast::<T>(), row));
-            }
+            let mut data = vec![T::default(); row * h as usize];
+            let (start, pitch) = (map.pData as usize, map.RowPitch as usize);
+            rows(&mut data, row, |y, out| {
+                out.copy_from_slice(std::slice::from_raw_parts((start + y * pitch) as *const T, row));
+            });
             self.ctx.Unmap(&staging, 0);
+            // Otherwise the driver keeps this copy of the picture for a while.
+            drop(staging);
+            self.ctx.Flush();
             Ok(data)
         }
     }
@@ -231,7 +244,7 @@ struct Grid {
     cells: [Views; 2],
     spread: [Views; 2],
     result: [Views; 2],
-    /// 1x1 maximum over all pixels, as float bits.
+    /// Maximum over all pixels as float bits, then the value for `Gpu::exceeds_sdr`.
     global: Views,
     /// Index of the most recent result, for temporal blending.
     current: usize,
@@ -422,7 +435,7 @@ impl Grid {
             cells: pair(DXGI_FORMAT_R32G32_FLOAT)?,
             spread: pair(DXGI_FORMAT_R32_FLOAT)?,
             result: pair(DXGI_FORMAT_R32_FLOAT)?,
-            global: create(1, 1, DXGI_FORMAT_R32_UINT)?,
+            global: create(2, 1, DXGI_FORMAT_R32_UINT)?,
             current: 0,
             fresh: true,
         })

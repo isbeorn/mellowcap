@@ -88,7 +88,7 @@ void cs_count(uint3 id : SV_DispatchThreadID)
 {
     int2 tile = id.xy;
     if (any(tile >= tiles)) return;
-    float count[LEVELS], sdr = 0, m = 0;
+    float count[LEVELS], sdr = 0, m = 0, above = 0;
     int i;
     [unroll] for (i = 0; i < LEVELS; i++) count[i] = 0;
     [loop] for (int y = 0; y < TILE; y++)
@@ -99,6 +99,9 @@ void cs_count(uint3 id : SV_DispatchThreadID)
             float3 c = load_linear(p);
             float v = max3(c);
             m = max(m, v);
+            // More than 1.01 where `hdr::has_content` finds a pixel.
+            float3 r = src.Load(int3(p + src_origin, 0)).rgb / white;
+            above = max(above, max(min(r.r, min(r.g, r.b)), max3(r) * 1.01 / 1.25));
             sdr += is_sdr_colour(c) ? 1 : 0;
             float e = encode(v);
             if (e <= knee) continue;
@@ -112,6 +115,7 @@ void cs_count(uint3 id : SV_DispatchThreadID)
     [unroll] for (i = 0; i < LEVELS; i++)
         cells_out[int2(tile.x, tile.y + i * tiles.y)] = float2(count[i], sdr) / area;
     InterlockedMax(global_out[uint2(0, 0)], asuint(m));   // positive floats order like uints
+    InterlockedMax(global_out[uint2(1, 0)], asuint(above));
 }
 
 float2 cell(int2 tile, int level)

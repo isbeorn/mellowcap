@@ -458,7 +458,7 @@ impl App {
             let (tx, copied) = std::sync::mpsc::channel();
             run_on_ui(move || {
                 let Some(a) = app() else { return };
-                let copy = shell::copy_image(a.hwnd(), &clip, true);
+                let copy = shell::copy_image(a.hwnd(), clip, true);
                 crate::trace!("on the clipboard after {:?}", started.elapsed());
                 if let Err(e) = &copy {
                     crate::log!("copy failed: {e}");

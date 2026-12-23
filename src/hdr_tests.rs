@@ -87,6 +87,32 @@ fn pattern(i: u32) -> u32 {
     if i < 256 { i * 0x010101 } else { (i - 256) << 16 | (511 - i) << 8 | (i * 7) % 256 }
 }
 
+/// The graphics card may only rule HDR content out where there is none.
+#[test]
+fn hdr_content_is_never_missed() {
+    let (_turn, gpu, _) = setup();
+    let white = 2.5;
+    let half = |c: [f32; 3]| [c[0], c[1], c[2], 1.0].map(|v| crate::hdr::to_half(v * white));
+    for (colour, content) in [
+        ([1.0, 1.0, 1.0], false),
+        ([1.0, 0.0, 0.0], false),
+        ([1.22, -0.04, -0.02], false),
+        ([1.02, 1.02, 1.02], true),
+        ([1.27, -0.2, 0.1], true),
+        ([0.0, 0.0, 1.3], true),
+        ([40.0, 40.0, 40.0], true),
+    ] {
+        // One pixel in the last corner.
+        let (w, h) = (130, 70);
+        let mut data = half([0.5, 0.5, 0.5]).repeat(w * h);
+        let last = data.len() - 4;
+        data[last..].copy_from_slice(&half(colour));
+        assert_eq!(crate::hdr::has_content(&data, white), content, "{colour:?}");
+        crate::hdr::to_sdr(&gpu, (w as u32, h as u32), &crate::hdr::Hdr { white, data }).unwrap();
+        assert_eq!(gpu.exceeds_sdr().unwrap(), content, "{colour:?} on the graphics card");
+    }
+}
+
 /// Every SDR colour must come back exactly as the application drew it, on every monitor.
 #[test]
 fn sdr_content_is_bit_exact() {
