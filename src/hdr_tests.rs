@@ -253,7 +253,7 @@ fn recording_keeps_colours() {
             pattern.1.paint(1.0, |c| draw(c, tick)).unwrap();
             settle(10);
         }
-        shared.stop.store(true, std::sync::atomic::Ordering::Release);
+        shared.stop.set();
         rx.recv_timeout(Duration::from_secs(10)).unwrap().unwrap().unwrap();
 
         let length = player::duration(&video).unwrap();

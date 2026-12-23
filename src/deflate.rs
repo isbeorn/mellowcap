@@ -4,9 +4,10 @@
 use flate2::{Compress, Compression, FlushCompress, Status};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// Bytes per block. Blocks don't share repeated content, which hardly matters at this size.
-const BLOCK: usize = 1 << 20;
-/// The next level takes three times as long and saves 1 to 4 %.
+/// Bytes per block. Small ones keep all threads busy to the end. Blocks don't share repeated
+/// content, which costs less than 1 % at this size.
+const BLOCK: usize = 1 << 17;
+/// The next level takes about 1.5 times as long and saves 1 to 4 %.
 const LEVEL: u32 = 5;
 const ADLER: u32 = 65521;
 
@@ -16,7 +17,7 @@ const ADLER: u32 = 65521;
 pub fn idat(height: usize, row: usize, bpp: usize, fill: impl Fn(usize, &mut [u8]) + Sync) -> Vec<u8> {
     let rows = BLOCK.div_ceil(row).min(height);
     let blocks = height.div_ceil(rows);
-    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(8)).min(blocks);
+    let threads = std::thread::available_parallelism().map_or(4, |n| n.get().min(32)).min(blocks);
     let next = AtomicUsize::new(0);
     let work = || {
         let mut done = Vec::new();

@@ -13,7 +13,7 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct3D11::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
-use windows::Win32::Graphics::Gdi::HMONITOR;
+use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, HMONITOR};
 use windows::Win32::System::WinRT::Direct3D11::*;
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::*;
@@ -44,6 +44,16 @@ impl Monitor {
     }
     pub fn scale(&self) -> f32 {
         self.dpi as f32 / 96.0
+    }
+    /// Refreshes per second, rounded down.
+    pub fn refresh_rate(&self) -> Option<u32> {
+        let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+        unsafe {
+            let name = self.output.GetDesc1().ok()?.DeviceName;
+            let found = EnumDisplaySettingsW(PCWSTR(name.as_ptr()), ENUM_CURRENT_SETTINGS, &mut mode).as_bool();
+            // 0 and 1 stand for the default of the hardware.
+            (found && mode.dmDisplayFrequency > 1).then_some(mode.dmDisplayFrequency)
+        }
     }
 }
 
@@ -256,22 +266,37 @@ fn graphics_capture(gpu: &Gpu, monitor: &Monitor) -> Result<Frame> {
     frame
 }
 
+/// A capture of all monitors that has started but still waits for their pictures.
+pub struct Pending(Vec<(Monitor, Result<IDXGIOutputDuplication>)>);
+
+/// Starts to freeze every monitor.
+pub fn start_all(gpu: &Gpu) -> Result<Pending> {
+    // All monitors start before the first one is read, so that their waits overlap.
+    Ok(Pending(monitors()?.into_iter().map(|m| (m.clone(), duplicate(gpu, &m))).collect()))
+}
+
+impl Pending {
+    pub fn monitors(&self) -> impl Iterator<Item = &Monitor> {
+        self.0.iter().map(|(m, _)| m)
+    }
+
+    /// Waits for the pictures, in the order of `monitors`. Fails only if there are none at all.
+    pub fn finish(self, gpu: &Gpu) -> Result<Vec<Option<Frame>>> {
+        let mut last = Error::empty();
+        let mut frames = Vec::new();
+        for (m, dup) in self.0 {
+            frames.push(finish_grab(gpu, &m, dup).inspect_err(|e| {
+                crate::log!("capture failed: {e}");
+                last = e.clone();
+            }).ok());
+        }
+        if frames.iter().all(Option::is_none) { Err(last) } else { Ok(frames) }
+    }
+}
+
 /// Freezes every monitor. Monitors that cannot be captured are left out.
 pub fn grab_all(gpu: &Gpu) -> Result<Vec<Frame>> {
-    let mut last = Error::empty();
-    let mut frames = Vec::new();
-    // Start all monitors first so that their waits overlap.
-    let started: Vec<_> = monitors()?.into_iter().map(|m| (duplicate(gpu, &m), m)).collect();
-    for (dup, m) in started {
-        match finish_grab(gpu, &m, dup) {
-            Ok(f) => frames.push(f),
-            Err(e) => {
-                crate::log!("capture failed: {e}");
-                last = e;
-            }
-        }
-    }
-    if frames.is_empty() { Err(last) } else { Ok(frames) }
+    Ok(start_all(gpu)?.finish(gpu)?.into_iter().flatten().collect())
 }
 
 impl Frame {

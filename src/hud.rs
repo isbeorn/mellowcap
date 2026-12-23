@@ -213,7 +213,7 @@ impl Hud {
             ID_AUDIO => drop(s.audio.fetch_xor(true, Relaxed)),
             ID_STOP | ID_DISCARD => {
                 s.discard.store(id == ID_DISCARD, Release);
-                s.stop.store(true, Release);
+                s.stop.set();
                 self.stopping.set(true);
                 let _ = unsafe { ShowWindow(self.outline.get(), SW_HIDE) };
             }
@@ -225,7 +225,7 @@ impl Hud {
 
 impl Drop for Hud {
     fn drop(&mut self) {
-        self.shared.stop.store(true, Release);
+        self.shared.stop.set();
         for h in [self.bar.get(), self.outline.get()] {
             if !h.is_invalid() {
                 let _ = unsafe { DestroyWindow(h) };

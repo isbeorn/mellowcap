@@ -120,11 +120,12 @@ pub struct ClipImage {
 }
 
 impl ClipImage {
-    pub fn new(img: &Image) -> Self {
+    /// Also returns the PNG file, which doesn't have to be compressed again for saving.
+    pub fn new(img: &Image) -> (Self, Vec<u8>) {
         std::thread::scope(|s| {
-            let png = s.spawn(|| Global::from(&img.to_png(true)));
-            let dib = Global::new(dib_size(img), |out| write_dib(img, out));
-            Self { dib, png: png.join().expect("PNG encoder") }
+            let dib = s.spawn(|| Global::new(dib_size(img), |out| write_dib(img, out)));
+            let png = img.to_png();
+            (Self { dib: dib.join().expect("bitmap"), png: Global::from(&png) }, png)
         })
     }
 }

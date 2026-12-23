@@ -44,7 +44,8 @@ pub enum Origin {
 
 pub struct App {
     hwnd: Cell<HWND>,
-    gpu: RefCell<Rc<Gpu>>,
+    /// `None` only while the app starts.
+    gpu: RefCell<Option<Rc<Gpu>>>,
     settings: RefCell<Settings>,
     overlay: RefCell<Option<Rc<Overlay>>>,
     editors: RefCell<Vec<Rc<Editor>>>,
@@ -194,9 +195,14 @@ pub fn forward(args: &[String]) -> bool {
 
 pub fn run(command: Command) -> Result<()> {
     let started = Instant::now();
+    // Takes far longer than everything else here, so it runs next to it.
+    struct Ready(Gpu);
+    // Its objects aren't tied to a thread, they only must not be used by two at once.
+    unsafe impl Send for Ready {}
+    let gpu = std::thread::spawn(|| Gpu::new().map(Ready));
     let app = Rc::new(App {
         hwnd: Cell::default(),
-        gpu: RefCell::new(Rc::new(Gpu::new()?)),
+        gpu: Default::default(),
         settings: RefCell::new(Settings::load()),
         overlay: Default::default(),
         editors: Default::default(),
@@ -230,6 +236,8 @@ pub fn run(command: Command) -> Result<()> {
     if let Err(e) = crate::install::register_identity() {
         crate::log!("identity registration failed: {e}");
     }
+    let Ready(gpu) = gpu.join().expect("graphics devices")?;
+    *app.gpu.borrow_mut() = Some(Rc::new(gpu));
     if command == Command::Background {
         let gpu = app.gpu()?;
         defer(move || {
@@ -263,10 +271,12 @@ impl App {
 
     /// The shared GPU devices, recreated after a driver reset.
     pub fn gpu(&self) -> Result<Rc<Gpu>> {
-        if self.gpu.borrow().is_lost() {
-            *self.gpu.borrow_mut() = Rc::new(Gpu::new()?);
+        if let Some(gpu) = self.gpu.borrow().as_ref().filter(|g| !g.is_lost()) {
+            return Ok(gpu.clone());
         }
-        Ok(self.gpu.borrow().clone())
+        let gpu = Rc::new(Gpu::new()?);
+        *self.gpu.borrow_mut() = Some(gpu.clone());
+        Ok(gpu)
     }
 
     /// Completes a running recording and pending screenshots before the process ends.
@@ -368,9 +378,9 @@ impl App {
             let _ = unsafe { DwmFlush().and_then(|_| DwmFlush()) };
         }
         let result = self.gpu().and_then(|gpu| {
-            let frames = capture::grab_all(&gpu)?;
-            crate::trace!("frozen after {:?}", started.elapsed());
+            let pending = capture::start_all(&gpu)?;
             if shape == Shape::Full && mode == Mode::Snip {
+                let frames: Vec<_> = pending.finish(&gpu)?.into_iter().flatten().collect();
                 let all = frames.iter().map(|f| f.monitor.rect).reduce(capture::union).unwrap_or_default();
                 let hdr = self.settings.borrow().hdr_shots;
                 self.finished(Outcome::Image(capture::cut(&gpu, &frames, all, hdr)?), origin);
@@ -381,7 +391,7 @@ impl App {
                 this.overlay.borrow_mut().take();
                 this.finished(outcome, origin);
             });
-            Overlay::open(&gpu, frames, &self.settings(), mode, shape, done).map(Some)
+            Overlay::open(&gpu, pending, &self.settings(), mode, shape, done).map(Some)
         });
         match result {
             Ok(o) => *self.overlay.borrow_mut() = o,
@@ -400,7 +410,8 @@ impl App {
         }
     }
 
-    /// Frees memory once nothing was captured or closed for a while.
+    /// Frees memory once nothing was captured or closed for a while. The next snip takes a few
+    /// milliseconds longer after that, so it doesn't happen between quick ones.
     fn trim_soon(&self) {
         unsafe { SetTimer(Some(self.hwnd()), TIMER_TRIM, 5000, None) };
     }
@@ -460,7 +471,7 @@ impl App {
         let work = Work::begin();
         std::thread::spawn(move || {
             let _work = work;
-            let clip = ClipImage::new(&img);
+            let (clip, png) = ClipImage::new(&img);
             let (tx, copied) = std::sync::mpsc::channel();
             run_on_ui(move || {
                 let Some(a) = app() else { return };
@@ -477,7 +488,7 @@ impl App {
             }
             let target = saved.clone().unwrap_or_else(|| temp_shot(&stem));
             let _ = std::fs::create_dir_all(target.parent().unwrap());
-            let written = hdr::save(&img, &target, true).map_err(|e| e.to_string());
+            let written = hdr::save_new(&img, &png, &target).map_err(|e| e.to_string());
             crate::trace!("saved after {:?}", started.elapsed());
             if let Err(e) = &written {
                 crate::log!("save failed: {e}");
@@ -631,7 +642,9 @@ impl Handler for App {
                 // Restarted by every snip and closed window, so this only runs once things are quiet.
                 if self.overlay.try_borrow().is_ok_and(|o| o.is_none()) {
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_TRIM) };
-                    Gpu::trim(&mut self.gpu.borrow_mut());
+                    if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
+                        Gpu::trim(gpu);
+                    }
                 }
             }
             WM_COPYDATA => {

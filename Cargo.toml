@@ -11,7 +11,7 @@ windows-numerics = "0.3.1"
 windows-future = "0.3.2"
 windows-collections = "0.3.2"
 png = "0.18.1"
-flate2 = "1.1.11"
+flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
 
 [dependencies.windows]
 version = "0.62.2"
@@ -68,6 +68,7 @@ features = [
   "Win32_System_Performance",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
+  "Win32_System_SystemServices",
   "Win32_System_TaskScheduler",
   "Win32_System_Threading",
   "Win32_System_Variant",

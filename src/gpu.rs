@@ -10,6 +10,8 @@ use windows::Win32::Graphics::DirectComposition::*;
 use windows::Win32::Graphics::DirectWrite::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::Win32::Graphics::Dxgi::*;
+use windows::Win32::System::Memory::*;
+use windows::Win32::System::SystemServices::*;
 use windows::core::*;
 
 pub struct Gpu {
@@ -79,6 +81,10 @@ impl Gpu {
         }
         gpu.tonemapper.grid.borrow_mut().take();
         gpu.release();
+        // The same for what the heap keeps after all the threads that compressed a picture.
+        let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
+        let (data, size) = ((&raw const info).cast(), size_of_val(&info));
+        let _ = unsafe { HeapSetInformation(None, HeapOptimizeResources, Some(data), size) };
     }
 
     fn release(&self) {

@@ -244,6 +244,15 @@ pub fn save(img: &Image, path: &Path, ours: bool) -> Result<()> {
     })
 }
 
+/// Saves a new screenshot whose SDR version is `png` already.
+pub fn save_new(img: &Image, png: &[u8], path: &Path) -> Result<()> {
+    std::fs::write(path, png)?;
+    match &img.hdr {
+        Some(hdr) => std::fs::write(sibling(path), to_png(img, hdr)).map_err(Into::into),
+        None => Ok(()),
+    }
+}
+
 /// Whether two files were written at about the same time. Otherwise another program may have
 /// changed one of them.
 fn saved_together(a: &Path, b: &Path) -> bool {

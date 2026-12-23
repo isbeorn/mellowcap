@@ -28,6 +28,70 @@ const FPS: u32 = 60;
 /// Media Foundation time unit: 100 ns.
 const SECOND: i64 = 10_000_000;
 const RATE: i64 = 48_000;
+/// Time from one frame to the next.
+const STEP: i64 = SECOND / FPS as i64;
+
+/// Wakes the threads of a recording when it is time to stop.
+pub struct Signal(HANDLE);
+
+unsafe impl Send for Signal {}
+unsafe impl Sync for Signal {}
+
+impl Default for Signal {
+    fn default() -> Self {
+        Self(unsafe { CreateEventW(None, true, false, None) }.expect("event"))
+    }
+}
+
+impl Drop for Signal {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+impl Signal {
+    pub fn set(&self) {
+        let _ = unsafe { SetEvent(self.0) };
+    }
+
+    fn is_set(&self) -> bool {
+        self.wait(0)
+    }
+
+    /// Returns early and with true once the signal is set.
+    fn wait(&self, ms: u32) -> bool {
+        unsafe { WaitForSingleObject(self.0, ms) == WAIT_OBJECT_0 }
+    }
+}
+
+/// How often the capture delivers frames at most. If every second or third refresh gives the
+/// right rate, Windows can skip the others, which spares the graphics card many copies. With a
+/// full step it would lose frames that come a moment early. Otherwise `Pace` needs all of them.
+fn update_interval(refresh_rate: Option<u32>) -> i64 {
+    match refresh_rate.map(|r| (r + 1) % FPS) {
+        Some(0..=1) => STEP * 3 / 4,
+        _ => SECOND / 1000,
+    }
+}
+
+/// Picks the frames to record, because the screen may refresh faster than `FPS`.
+#[derive(Default)]
+struct Pace {
+    due: i64,
+}
+
+impl Pace {
+    /// Frames may come a little early. Too much tolerance would let additional ones through.
+    fn accepts(&self, time: i64) -> bool {
+        time >= self.due - STEP / 5
+    }
+
+    /// The next frame is due one step after the last one was, not after it came, so that
+    /// delays don't add up. After a gap it starts anew.
+    fn advance(&mut self, time: i64) {
+        self.due = (self.due + STEP).max(time + STEP * 3 / 4);
+    }
+}
 
 /// Recording time without pauses, readable from any thread.
 #[derive(Default)]
@@ -47,8 +111,10 @@ fn qpc() -> i64 {
 }
 
 impl Clock {
-    fn begin(&self) {
-        self.start.store(qpc(), Release);
+    /// Starts with a frame that the screen showed at `time`.
+    fn begin(&self, time: i64) {
+        // A still screen may deliver an old one.
+        self.start.store(time.clamp(qpc() - STEP, qpc()), Release);
     }
 
     /// `None` until the first frame arrived.
@@ -56,7 +122,12 @@ impl Clock {
         let start = self.start.load(Acquire);
         let paused_at = self.paused_at.load(Acquire);
         let t = if paused_at != 0 { paused_at } else { qpc() };
-        (start != 0).then(|| (t - start - self.paused_total.load(Acquire)).max(0))
+        (start != 0).then(|| self.at(t))
+    }
+
+    /// Recording time of a moment on the system clock.
+    fn at(&self, time: i64) -> i64 {
+        (time - self.start.load(Acquire) - self.paused_total.load(Acquire)).max(0)
     }
 
     pub fn is_paused(&self) -> bool {
@@ -76,7 +147,7 @@ impl Clock {
 
 #[derive(Default)]
 pub struct Shared {
-    pub stop: AtomicBool,
+    pub stop: Signal,
     pub discard: AtomicBool,
     pub mic: AtomicBool,
     pub audio: AtomicBool,
@@ -315,49 +386,71 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
             let _ = SetEvent(HANDLE(arrived_raw as _));
             Ok(())
         }))?;
-        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: SECOND / FPS as i64 });
+        let _ = session.SetMinUpdateInterval(TimeSpan { Duration: update_interval(m.refresh_rate()) });
         session.StartCapture()?;
 
-        let mut encoder =
-            Encoder { d3d, ctx, allocator, writer, last: None, last_time: -SECOND, audio_frames: 0, size: (w, h), hdr };
+        let mut encoder = Encoder {
+            d3d,
+            ctx,
+            allocator,
+            writer,
+            last: None,
+            last_time: -SECOND,
+            pace: Pace::default(),
+            audio_frames: 0,
+            size: (w, h),
+            hdr,
+        };
         let mut held: Option<Direct3D11CaptureFrame> = None;
         let mut result = Ok(());
-        while !shared.stop.load(Acquire) {
+        while !shared.stop.is_set() {
             let clock = &shared.clock;
-            WaitForSingleObject(arrived, if held.is_some() { 4 } else { 30 });
-            while let Ok(f) = pool.TryGetNextFrame() {
-                held = Some(f);
-            }
-            encoder.write_audio(&rx)?;
-            if clock.is_paused() {
-                held = None;
-                continue;
-            }
-            if clock.now().is_none() && held.is_some() {
-                clock.begin();
-            }
-            let Some(now) = clock.now() else { continue };
-            let since = now - encoder.last_time;
-            // Half a frame of slack keeps a 60 Hz source from being halved by jitter.
-            let step = if held.is_some() && since >= SECOND / FPS as i64 / 2 + 1 {
-                let frame = held.take().unwrap();
-                let tex = frame_texture(&frame)?;
-                let view = srv(&encoder.d3d, &tex)?;
-                let source = Source { view: &view, x, y, w: sw, h: sh, white: m.hdr.then_some(m.white) };
-                encoder.write_frame(&tonemapper, source, now)
-            } else if since > SECOND / 2 {
-                encoder.repeat(now)
-            } else {
-                Ok(())
-            };
-            if let Err(e) = step {
-                result = Err(e);
+            WaitForMultipleObjects(&[arrived, shared.stop.0], false, if held.is_some() { 4 } else { 30 });
+            result = (|| {
+                let write = |encoder: &mut Encoder, frame: Direct3D11CaptureFrame, time| {
+                    let view = srv(&encoder.d3d, &frame_texture(&frame)?)?;
+                    let source = Source { view: &view, x, y, w: sw, h: sh, white: m.hdr.then_some(m.white) };
+                    encoder.write_frame(&tonemapper, source, time)
+                };
+                while let Ok(frame) = pool.TryGetNextFrame() {
+                    held = None;
+                    if clock.is_paused() {
+                        continue;
+                    }
+                    let shown = frame.SystemRelativeTime()?.Duration;
+                    if clock.now().is_none() {
+                        clock.begin(shown);
+                    }
+                    let time = clock.at(shown);
+                    if encoder.pace.accepts(time) {
+                        write(&mut encoder, frame, time)?;
+                    } else {
+                        held = Some(frame);
+                    }
+                }
+                encoder.write_audio(&rx)?;
+                if clock.is_paused() {
+                    held = None;
+                    return Ok(());
+                }
+                let Some(now) = clock.now() else { return Ok(()) };
+                let since = now - encoder.last_time;
+                if since >= 2 * STEP && let Some(frame) = held.take() {
+                    // Nothing newer came, so this is what the screen shows now.
+                    write(&mut encoder, frame, now)
+                } else if since > SECOND / 2 {
+                    encoder.repeat(now)
+                } else {
+                    Ok(())
+                }
+            })();
+            if result.is_err() {
                 break;
             }
         }
         let _ = session.Close();
         let _ = pool.Close();
-        shared.stop.store(true, Release);
+        shared.stop.set();
         let _ = audio.join();
         let _ = CloseHandle(arrived);
         result?;
@@ -381,6 +474,7 @@ struct Encoder {
     writer: Writer,
     last: Option<IMFSample>,
     last_time: i64,
+    pace: Pace,
     audio_frames: i64,
     size: (u32, u32),
     hdr: bool,
@@ -448,11 +542,12 @@ impl Encoder {
             let buffer = sample.GetBufferByIndex(0)?;
             buffer.SetCurrentLength(buffer.cast::<IMF2DBuffer>()?.GetContiguousLength()?)?;
             sample.SetSampleTime(time)?;
-            sample.SetSampleDuration(SECOND / FPS as i64)?;
+            sample.SetSampleDuration(STEP)?;
             self.writer.sink.WriteSample(self.writer.video, &sample)?;
         }
         self.last = Some(sample);
         self.last_time = time;
+        self.pace.advance(time);
         Ok(())
     }
 
@@ -582,7 +677,7 @@ fn audio_thread(shared: &Shared, tx: Sender<Vec<i16>>) {
     let mut failed = [false; 2];
     let mut written = 0i64;
     loop {
-        let stopping = shared.stop.load(Acquire);
+        let stopping = shared.stop.is_set();
         for (i, wanted) in [&shared.audio, &shared.mic].into_iter().enumerate() {
             let wanted = wanted.load(Relaxed);
             if !wanted {
@@ -625,7 +720,7 @@ fn audio_thread(shared: &Shared, tx: Sender<Vec<i16>>) {
         if stopping {
             return;
         }
-        std::thread::sleep(Duration::from_millis(10));
+        shared.stop.wait(10);
     }
 }
 
@@ -639,6 +734,34 @@ mod tests {
         assert_eq!(output_size(3840, 2160), (3840, 2160));
         assert_eq!(output_size(5120, 1440), (4096, 1152));
         assert_eq!(output_size(1, 1), (2, 2));
+    }
+
+    #[test]
+    fn frames_keep_their_rhythm() {
+        assert!([59, 60, 119, 120, 240].iter().all(|r| update_interval(Some(*r)) > STEP / 2));
+        assert!([75, 100, 144, 165].iter().all(|r| update_interval(Some(*r)) < STEP / 4));
+        // Refresh rates with frames that come up to 0.5 ms early or late.
+        for (rate, fps) in [(59.94, 59.94), (60.0, 60.0), (100.0, 60.0), (119.88, 59.94), (120.0, 60.0), (144.0, 60.0), (240.0, 60.0)] {
+            let mut pace = Pace::default();
+            let mut taken = Vec::new();
+            for i in 0..(rate * 20.0) as i64 {
+                let time = (i as f64 / rate * SECOND as f64) as i64 + [0, 3_000, -2_000, 5_000, -5_000][i as usize % 5];
+                if pace.accepts(time) {
+                    pace.advance(time);
+                    taken.push(i);
+                }
+            }
+            let got = taken.len() as f64 / 20.0;
+            assert!((got - fps).abs() < 0.3, "{got} fps from {rate} Hz");
+            let steps = taken.windows(2).map(|t| t[1] - t[0]);
+            let even = (rate / fps).ceil() as i64;
+            assert!(steps.clone().all(|s| s <= even), "gap of {:?} at {rate} Hz", steps.max());
+        }
+        // A still screen doesn't lead to a burst afterwards.
+        let mut pace = Pace::default();
+        pace.advance(0);
+        pace.advance(5 * SECOND);
+        assert!(!pace.accepts(5 * SECOND + STEP / 2));
     }
 
     #[test]
@@ -669,7 +792,7 @@ mod tests {
     fn clock_excludes_pauses() {
         let c = Clock::default();
         assert!(c.now().is_none());
-        c.begin();
+        c.begin(qpc());
         std::thread::sleep(Duration::from_millis(30));
         c.set_paused(true);
         let t = c.now().unwrap();

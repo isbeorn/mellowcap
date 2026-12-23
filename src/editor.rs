@@ -596,7 +596,7 @@ impl Editor {
                 st.copied_revision = st.marks.as_ref().map_or(0, |a| a.revision);
             }
             std::thread::spawn(move || {
-                let clip = ClipImage::new(&img);
+                let (clip, _) = ClipImage::new(&img);
                 app::run_on_ui(move || {
                     if let Some(a) = app::app()
                         && let Err(e) = shell::copy_image(a.hwnd(), clip, announce)

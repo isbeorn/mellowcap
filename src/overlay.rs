@@ -1,7 +1,7 @@
 //! The full screen selection overlay: one window per monitor over a frozen desktop.
 
 use crate::annot::{Annotator, Tool};
-use crate::capture::{self, Frame, intersect, union};
+use crate::capture::{self, Frame, Pending, intersect, union};
 use crate::gpu::Gpu;
 use crate::image::Image;
 use crate::settings::{Settings, tr};
@@ -140,8 +140,8 @@ struct State {
 }
 
 struct View {
-    overlay: Weak<Overlay>,
-    index: usize,
+    overlay: OnceCell<Weak<Overlay>>,
+    index: Cell<usize>,
     rect: RECT,
     scale: f32,
     hwnd: Cell<HWND>,
@@ -150,6 +150,18 @@ struct View {
 }
 
 type Done = Box<dyn FnOnce(Outcome)>;
+
+/// Windows that are closed again unless the overlay takes them over.
+#[derive(Default)]
+struct Windows(Vec<HWND>);
+
+impl Drop for Windows {
+    fn drop(&mut self) {
+        for h in &self.0 {
+            let _ = unsafe { DestroyWindow(*h) };
+        }
+    }
+}
 
 pub struct Overlay {
     gpu: Rc<Gpu>,
@@ -217,15 +229,66 @@ pub fn warm_up(gpu: &Rc<Gpu>) -> Result<()> {
 }
 
 impl Overlay {
-    /// Shows the overlay over already frozen frames. `done` runs once, after the overlay is gone.
+    /// Shows the overlay as soon as the screen is frozen. The windows are made while the capture
+    /// still waits for the pictures. `done` runs once, after the overlay is gone.
     pub fn open(
         gpu: &Rc<Gpu>,
-        frames: Vec<Frame>,
+        pending: Pending,
         settings: &Settings,
         mode: Mode,
         shape: Shape,
         done: Done,
     ) -> Result<Rc<Overlay>> {
+        let mut windows = Windows::default();
+        let below = window_rects();
+        let theme = Theme::new(settings.dark());
+        let mut made = Vec::new();
+        for m in pending.monitors() {
+            let view = Rc::new(View {
+                overlay: OnceCell::new(),
+                index: Cell::new(0),
+                rect: m.rect,
+                scale: m.scale(),
+                hwnd: Cell::default(),
+                surface: OnceCell::new(),
+                frozen: OnceCell::new(),
+            });
+            let hwnd = win::create(
+                view.clone(),
+                Create {
+                    class: win::CLASS,
+                    title: "Mellowcap",
+                    ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
+                    style: WS_POPUP,
+                    rect: m.rect,
+                    parent: None,
+                },
+            )?;
+            windows.0.push(hwnd);
+            view.hwnd.set(hwnd);
+            win::dwm_flag(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
+            win::dwm_flag(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
+            let surface = Surface::new(gpu, hwnd, m.width(), m.height(), m.hdr.then_some(m.white))?;
+            made.push((view, surface));
+        }
+
+        let mut frames = Vec::new();
+        let mut views = Vec::new();
+        for ((view, mut surface), frame) in made.into_iter().zip(pending.finish(gpu)?) {
+            // Without a picture, `windows` closes the window again.
+            let Some(f) = frame else { continue };
+            let m = &f.monitor;
+            if f.float != m.hdr {
+                // A window can only have one surface at a time.
+                drop(surface);
+                surface = Surface::new(gpu, view.hwnd.get(), m.width(), m.height(), f.float.then_some(m.white))?;
+            }
+            let _ = view.frozen.set(frozen_bitmap(&surface.dc, &f)?);
+            let _ = view.surface.set(surface);
+            view.index.set(frames.len());
+            views.push(view);
+            frames.push(f);
+        }
         let mouse = win::cursor_pos();
         let host = frames
             .iter()
@@ -234,11 +297,11 @@ impl Overlay {
             .unwrap_or(0);
         let overlay = Rc::new(Overlay {
             gpu: gpu.clone(),
-            windows: window_rects(),
-            theme: Theme::new(settings.dark()),
+            windows: below,
+            theme,
             sdr: RefCell::new(vec![None; frames.len()]),
             frames,
-            views: Default::default(),
+            views: RefCell::new(views.clone()),
             st: RefCell::new(State {
                 mode,
                 shape,
@@ -259,39 +322,13 @@ impl Overlay {
             done: RefCell::new(None),
             settings: settings.clone(),
         });
-        for (index, f) in overlay.frames.iter().enumerate() {
-            let m = &f.monitor;
-            let view = Rc::new(View {
-                overlay: Rc::downgrade(&overlay),
-                index,
-                rect: m.rect,
-                scale: m.scale(),
-                hwnd: Cell::default(),
-                surface: OnceCell::new(),
-                frozen: OnceCell::new(),
-            });
-            let hwnd = win::create(
-                view.clone(),
-                Create {
-                    class: win::CLASS,
-                    title: "Mellowcap",
-                    ex: WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP,
-                    style: WS_POPUP,
-                    rect: m.rect,
-                    parent: None,
-                },
-            )?;
-            view.hwnd.set(hwnd);
-            overlay.views.borrow_mut().push(view.clone());
-            win::dwm_flag(hwnd, DWMWA_TRANSITIONS_FORCEDISABLED, 1);
-            win::dwm_flag(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_DONOTROUND.0);
-            let surface = Surface::new(gpu, hwnd, m.width(), m.height(), f.float.then_some(m.white))?;
-            let _ = view.frozen.set(frozen_bitmap(&surface.dc, f)?);
-            let _ = view.surface.set(surface);
+        for v in &views {
+            let _ = v.overlay.set(Rc::downgrade(&overlay));
+            windows.0.retain(|h| *h != v.hwnd.get());
         }
+        drop(windows);
         overlay.update_hover();
         // Draw before showing so the first visible frame is complete.
-        let views = overlay.views.borrow().clone();
         for v in &views {
             overlay.paint(v)?;
         }
@@ -573,7 +610,7 @@ impl Overlay {
         let ui_hit = {
             let st = &mut *self.st.borrow_mut();
             st.mouse = p;
-            let hit = v.index == st.host && {
+            let hit = v.index.get() == st.host && {
                 let (x, y) = v.dip(p);
                 st.ui.mouse_down(x, y)
             };
@@ -641,7 +678,7 @@ impl Overlay {
             let st = &mut *self.st.borrow_mut();
             st.mouse = p;
             let (x, y) = v.dip(p);
-            dirty = if v.index == st.host && st.grab == Grab::None {
+            dirty = if v.index.get() == st.host && st.grab == Grab::None {
                 let changed = st.ui.mouse_move(x, y);
                 if changed && st.ui.hover.is_some() {
                     unsafe { SetTimer(Some(v.hwnd.get()), TIMER_TIP, 600, None) };
@@ -715,7 +752,7 @@ impl Overlay {
         let (x, y) = v.dip(p);
         let (clicked, over_ui, grab) = {
             let st = &mut *self.st.borrow_mut();
-            let over_ui = v.index == st.host && st.ui.hit(x, y).is_some();
+            let over_ui = v.index.get() == st.host && st.ui.hit(x, y).is_some();
             (st.ui.mouse_up(x, y), over_ui, std::mem::replace(&mut st.grab, Grab::None))
         };
         if let Some(id) = clicked {
@@ -852,7 +889,7 @@ impl Overlay {
     fn cursor(&self, v: &View) {
         let st = self.st.borrow();
         let (x, y) = v.dip(st.mouse);
-        let id = if v.index == st.host && st.ui.hit(x, y).is_some() {
+        let id = if v.index.get() == st.host && st.ui.hit(x, y).is_some() {
             IDC_ARROW
         } else if st.phase == Phase::Adjust && st.markup.is_none() {
             let sel = st.selection.unwrap_or_default();
@@ -895,7 +932,7 @@ impl Overlay {
             let st = &mut *self.st.borrow_mut();
             self.paint_scene(v, c, st, frozen);
             c.dip();
-            if v.index == st.host {
+            if v.index.get() == st.host {
                 st.ui.begin();
                 if st.grab == Grab::None || st.grab == Grab::Markup {
                     self.paint_toolbar(v, c, st);
@@ -1033,7 +1070,7 @@ impl Overlay {
         if !contains(v.rect, st.mouse) {
             return;
         }
-        let Some(img) = self.sdr_image(v.index) else { return };
+        let Some(img) = self.sdr_image(v.index.get()) else { return };
         const N: i32 = 13;
         const CELL: f32 = 10.0;
         c.dip();
@@ -1202,7 +1239,7 @@ impl View {
 
 impl Handler for View {
     fn message(&self, hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> Option<LRESULT> {
-        let o = self.overlay.upgrade()?;
+        let o = self.overlay.get()?.upgrade()?;
         o.done.borrow().as_ref()?;
         let point = || {
             let (x, y) = mouse_pos(lp);
