@@ -23,16 +23,19 @@ The files above are SDR and look right everywhere. Mellowcap can also keep the o
 
 The clipboard always gets the SDR version.
 
-## Install Mellowcap from source
+## Install Mellowcap
 
-You need Windows 11 and [Rust](https://www.rust-lang.org/tools/install) with the MSVC toolchain. Run these commands in the project folder:
+You need a 64-bit Intel or AMD PC with Windows 11. You don't need administrator rights:
+
+1. Download `mellowcap.exe` from the [latest release](https://github.com/isbeorn/mellowcap/releases/latest).
+2. Open PowerShell in the folder with the download.
+3. Run this command:
 
 ```powershell
-cargo build --release
-.\target\release\mellowcap.exe --install
+.\mellowcap.exe --install
 ```
 
-The first command builds the app. The second copies it to your user profile, adds it to the Start menu and starts it now and at every sign-in. You don't need administrator rights.
+The command copies Mellowcap to your user profile, adds it to the Start menu and starts it now and at every sign-in.
 
 Mellowcap then takes over these Snipping Tool shortcuts:
 
@@ -47,16 +50,31 @@ Some games and tools run as administrator. While one has focus, Windows hides th
 To make all shortcuts work there, install the helper:
 
 ```powershell
-.\target\release\mellowcap.exe --install-helper
+.\mellowcap.exe --install-helper
 ```
 
 Windows asks for administrator approval once. The helper starts at every sign-in, watches only for these shortcuts and tells Mellowcap to open. Mellowcap itself keeps running without administrator rights.
 
 To remove only the helper, run the same command with `--remove-helper`.
 
+### Update Mellowcap
+
+Download the new `mellowcap.exe` and run it with `--install` again. If you use the helper, also run it with `--install-helper`, because the first command doesn't update the helper.
+
 ### Uninstall Mellowcap
 
 Open **Settings > Apps > Installed apps** and remove Mellowcap. This also removes the helper. The shortcuts then open Snipping Tool again.
+
+## Build Mellowcap from source
+
+You need Windows 11 and [Rust](https://www.rust-lang.org/tools/install) with the MSVC toolchain. Run these commands in the project folder:
+
+```powershell
+cargo build --release
+.\target\release\mellowcap.exe --install
+```
+
+The first command builds the app. The second installs it the same way as the download.
 
 ## License
 
