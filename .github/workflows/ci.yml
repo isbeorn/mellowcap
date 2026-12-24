@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+      # Windows Server comes without it, and the exe doesn't start if it is missing.
+      - name: Install Media Foundation
+        run: Install-WindowsFeature Server-Media-Foundation
+      # hdr_tests need a real monitor. Run them locally with `cargo test`.
+      - name: Test
+        run: cargo test --locked -- --skip hdr_tests
+      - name: Build
+        run: cargo build --release --locked

@@ -1,0 +1,87 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0 # The release notes need the history and the previous tag.
+      - name: Check that the tag matches Cargo.toml
+        run: |
+          $version = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag $env:GITHUB_REF_NAME does not match version $version in Cargo.toml."
+          }
+      # Windows Server comes without it, and the exe doesn't start if it is missing.
+      - name: Install Media Foundation
+        run: Install-WindowsFeature Server-Media-Foundation
+      # hdr_tests need a real monitor. Run them locally before tagging.
+      - name: Test
+        run: cargo test --locked -- --skip hdr_tests
+      - name: Build
+        run: cargo build --release --locked
+      - name: Collect the exe and the release notes
+        run: |
+          New-Item -ItemType Directory dist | Out-Null
+          Copy-Item target/release/mellowcap.exe dist
+          $previous = git tag --list "v*" --merged "HEAD^" --sort=-v:refname | Select-Object -First 1
+          $range = $previous ? "$previous..HEAD" : "HEAD"
+          git log --format="- %s" --output=dist/notes.md $range
+      - uses: actions/upload-artifact@v7
+        with:
+          name: unsigned
+          path: dist
+          if-no-files-found: error
+          retention-days: 1
+
+  # A separate job, so that no build code runs where the certificate is available.
+  publish:
+    needs: build
+    runs-on: windows-latest
+    environment: production-signing
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: unsigned
+      - name: Set up Certum cloud signing
+        id: certum
+        uses: jay0lee/certum-cloud-code-sign@a3324503499c49090869856eeeecfe95fb613d87 # v1
+        with:
+          username: ${{ secrets.CERTUM_USERNAME }}
+          totp_secret: ${{ secrets.CERTUM_TOTP_SECRET }}
+      - name: Sign
+        env:
+          SIGNTOOL: ${{ steps.certum.outputs.signtool-path }}
+          THUMBPRINT: ${{ steps.certum.outputs.cert-thumbprint }}
+        run: |
+          # The timestamp server is not always reachable.
+          foreach ($attempt in 1..3) {
+            & $env:SIGNTOOL sign /sha1 $env:THUMBPRINT /fd SHA256 /tr http://time.certum.pl /td SHA256 /v mellowcap.exe
+            if ($LASTEXITCODE -eq 0) { break }
+            Start-Sleep -Seconds (5 * $attempt)
+          }
+          # /tw also rejects a signature without a timestamp. It would end with the certificate.
+          & $env:SIGNTOOL verify /pa /tw /v mellowcap.exe
+          if ($LASTEXITCODE -ne 0) { throw "mellowcap.exe has no valid signature with a timestamp." }
+      - name: Sign out of Certum
+        if: always()
+        uses: jay0lee/certum-cloud-code-sign/teardown@a3324503499c49090869856eeeecfe95fb613d87 # v1
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $hash = (Get-FileHash mellowcap.exe).Hash.ToLower()
+          Set-Content mellowcap.exe.sha256 "$hash  mellowcap.exe`n" -NoNewline
+          gh release create $env:GITHUB_REF_NAME mellowcap.exe mellowcap.exe.sha256 `
+            --verify-tag --title "Mellowcap $env:GITHUB_REF_NAME" --notes-file notes.md
