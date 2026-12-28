@@ -2,7 +2,7 @@
 
 Mellowcap is a screenshot and screen recording tool for Windows 11, written in Rust. It replaces Snipping Tool and captures high dynamic range (HDR) monitors without blown-out colors.
 
-![The Mellowcap editor with a screenshot of a mushroom landscape. An arrow labeled "HDR highlight" points at the sun.](assets/screenshot.png)
+![The Mellowcap editor with a screenshot of a sunset over a lake. In the left half, labeled "Blown out", the sun is a white spot. In the right half, labeled "Mellowcap", the sun and the sky keep their colors.](assets/screenshot.png)
 
 ## Why captures look blown out on HDR monitors
 
@@ -75,6 +75,33 @@ cargo build --release
 ```
 
 The first command builds the app. The second installs it the same way as the download.
+
+## Mellowcap compared with Snipping Tool
+
+One full-screen 4K screenshot, copied to the clipboard and saved as PNG:
+
+| | Mellowcap | Snipping Tool |
+|---|---|---|
+| Ready to paste | 9 ms | 85 ms |
+| File saved | 17 ms | 267 ms |
+| CPU time | 0.11 s | 0.97 s |
+| Peak memory | 183 MB | 604 MB |
+| Memory 5 seconds later | 53 MB | 0 MB, the app closes |
+| Installed size | 1.4 MB | 613 MB |
+
+What you get on an HDR monitor:
+
+| | Mellowcap | Snipping Tool |
+|---|---|---|
+| SDR content | Exact colors | Too bright by default\* |
+| HDR screenshots | SDR file and HDR file | SDR file only |
+| Recordings | 60 fps, SDR or HDR10 | 30 fps, SDR only |
+
+\* Snipping Tool has an HDR color corrector, which is off by default. With it on, bright areas keep their detail, but white turns light gray.
+
+Snipping Tool comes with Windows, uses no memory between screenshots and works over administrator windows without a helper.
+
+*Median values from December 2026 with Snipping Tool 11.2610.26.0, quick markup off, on Windows 11 with a Ryzen 9 7950X, a GeForce RTX 4090 and a 4K HDR monitor. Times start when the mouse button is released.*
 
 ## License
 
