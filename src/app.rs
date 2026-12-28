@@ -1,16 +1,17 @@
 //! The resident controller: shortcuts, tray icon, commands from other instances, and what
 //! happens with a finished snip. Everything here runs on the UI thread unless noted.
 
-use crate::capture;
+use crate::capture::{self, Keep, Monitor, Order};
+use crate::clip;
 use crate::editor::{Content, Editor};
 use crate::gpu::Gpu;
 use crate::hdr::{self, Hdr};
 use crate::hud::Hud;
-use crate::image::{self, Image};
+use crate::image::{self, Image, Picture};
 use crate::keys::{self, WM_SHORTCUT};
 use crate::overlay::{self, MarkupAction, Mode, Outcome, Overlay, RecordRequest, Shape};
 use crate::settings::{self, Settings, tr};
-use crate::shell::{self, ClipImage};
+use crate::shell;
 use crate::win::{self, CONTROLLER_CLASS, Create, Handler};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
@@ -29,6 +30,7 @@ const WM_RUN: u32 = WM_APP + 1;
 const WM_TRAY: u32 = WM_APP + 3;
 const TIMER_DELAY: usize = 1;
 const TIMER_TRIM: usize = 2;
+const TIMER_TRIM_AGAIN: usize = 3;
 
 static CONTROLLER: AtomicIsize = AtomicIsize::new(0);
 
@@ -51,6 +53,8 @@ pub struct App {
     editors: RefCell<Vec<Rc<Editor>>>,
     hud: RefCell<Option<Rc<Hud>>>,
     quitting: Cell<bool>,
+    /// The selection is being opened, which can let other messages in.
+    opening: Cell<bool>,
     /// Snip waiting for its delay.
     pending: Cell<Option<(Mode, Shape, Origin)>>,
     taskbar_created: u32,
@@ -200,6 +204,7 @@ pub fn run(command: Command) -> Result<()> {
     // Its objects aren't tied to a thread, they only must not be used by two at once.
     unsafe impl Send for Ready {}
     let gpu = std::thread::spawn(|| Gpu::new().map(Ready));
+    clip::owner();
     let app = Rc::new(App {
         hwnd: Cell::default(),
         gpu: Default::default(),
@@ -208,6 +213,7 @@ pub fn run(command: Command) -> Result<()> {
         editors: Default::default(),
         hud: Default::default(),
         quitting: Cell::new(false),
+        opening: Cell::new(false),
         pending: Cell::new(None),
         taskbar_created: unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) },
     });
@@ -244,6 +250,7 @@ pub fn run(command: Command) -> Result<()> {
             if let Err(e) = crate::overlay::warm_up(&gpu) {
                 crate::log!("warm-up failed: {e}");
             }
+            crate::layers::check_sharing(&gpu);
         });
     }
     app.execute(command);
@@ -257,6 +264,7 @@ pub fn run(command: Command) -> Result<()> {
     }
     app.tray(NIM_DELETE);
     app.finish_work();
+    clip::close();
     Ok(())
 }
 
@@ -351,10 +359,17 @@ impl App {
     // --- taking a snip ---------------------------------------------------------------------
 
     pub fn start_snip(self: &Rc<Self>, mode: Mode, shape: Option<Shape>, delay: u32, origin: Origin) {
-        if self.overlay.borrow().is_some() || mode == Mode::Record && self.hud.borrow().is_some() {
+        if self.opening.get() || self.overlay.borrow().is_some() || mode == Mode::Record && self.hud.borrow().is_some() {
             return;
         }
         let shape = shape.unwrap_or_else(|| Shape::from_setting(self.settings.borrow().shape));
+        // Replaces one that still waits, so that they never open on top of each other. Its hidden
+        // editors have to come back.
+        let waiting = self.pending.take();
+        if waiting.is_some() {
+            let _ = unsafe { KillTimer(Some(self.hwnd()), TIMER_DELAY) };
+        }
+        let origin = if matches!(waiting, Some((_, _, Origin::Editor))) { Origin::Editor } else { origin };
         if origin == Origin::Editor {
             for e in self.editors.borrow().iter() {
                 e.hide();
@@ -370,20 +385,42 @@ impl App {
 
     fn snip_now(self: &Rc<Self>, mode: Mode, shape: Shape, origin: Origin) {
         let started = Instant::now();
-        if shell::hide_toast() {
-            // Windows takes up to 20 ms to remove it.
-            std::thread::sleep(Duration::from_millis(60));
-        } else if origin == Origin::Editor && !self.editors.borrow().is_empty() {
-            // Let the compositor drop our own windows from the screen first.
-            let _ = unsafe { DwmFlush().and_then(|_| DwmFlush()) };
-        }
+        self.opening.set(true);
+        let own_windows = origin == Origin::Editor && !self.editors.borrow().is_empty();
+        let s = self.settings();
+        let keep = match origin {
+            _ if !s.hdr_shots => Keep::Nothing,
+            Origin::Shortcut => Keep::File,
+            Origin::Editor => Keep::Colours,
+        };
+        // Only the editor and the border need the pixels in one piece.
+        let direct = origin == Origin::Shortcut && !s.border;
         let result = self.gpu().and_then(|gpu| {
-            let pending = capture::start_all(&gpu)?;
+            let monitors = capture::monitors()?;
+            let freeze = |monitors: &[Monitor]| {
+                crate::trace!("selection shown after {:?}", started.elapsed());
+                // Lets this picture have the memory of the last one.
+                clip::settle();
+                if own_windows {
+                    // Let the compositor drop them from the screen first.
+                    let _ = unsafe { DwmFlush().and_then(|_| DwmFlush()) };
+                }
+                let check_again = shell::toast_pending() && shell::clear_toast();
+                let mut frames = capture::start_all(&gpu, monitors).finish(&gpu)?;
+                for (m, frame) in monitors.iter().zip(&mut frames) {
+                    // One that was only announced before may have appeared meanwhile.
+                    if check_again && frame.is_some() && shell::toast_covers(m.rect) && shell::clear_toast()
+                        && let Ok(again) = capture::grab(&gpu, m)
+                    {
+                        *frame = Some(again);
+                    }
+                }
+                Ok(frames)
+            };
             if shape == Shape::Full && mode == Mode::Snip {
-                let frames: Vec<_> = pending.finish(&gpu)?.into_iter().flatten().collect();
+                let frames: Vec<_> = freeze(&monitors)?.into_iter().flatten().collect();
                 let all = frames.iter().map(|f| f.monitor.rect).reduce(capture::union).unwrap_or_default();
-                let hdr = self.settings.borrow().hdr_shots;
-                self.finished(Outcome::Image(capture::cut(&gpu, &frames, all, hdr)?), origin);
+                self.finished(overlay::cut(&gpu, &frames, Order { rect: all, keep, direct }, None)?, origin);
                 return Ok(None);
             }
             let this = self.clone();
@@ -391,8 +428,9 @@ impl App {
                 this.overlay.borrow_mut().take();
                 this.finished(outcome, origin);
             });
-            Overlay::open(&gpu, pending, &self.settings(), mode, shape, done).map(Some)
+            Overlay::open(&gpu, monitors, &s, mode, shape, keep, direct, freeze, done).map(Some)
         });
+        self.opening.set(false);
         match result {
             Ok(o) => *self.overlay.borrow_mut() = o,
             Err(e) => {
@@ -401,7 +439,7 @@ impl App {
                 crate::hud::banner(tr("The screen can't be captured", "Der Bildschirm kann nicht aufgenommen werden"));
             }
         }
-        crate::trace!("overlay visible after {:?}", started.elapsed());
+        crate::trace!("screen frozen after {:?}", started.elapsed());
     }
 
     fn restore_editors(&self) {
@@ -424,10 +462,15 @@ impl App {
                     self.restore_editors();
                 }
             }
-            Outcome::Image(img) => self.deliver(img, origin, true),
+            Outcome::Image(img) => self.deliver(img, origin),
+            Outcome::Shot(shot) => {
+                self.copy_and_save(Arc::new(shot), true);
+                // The selection closes next, and Windows holds the clipboard up meanwhile.
+                clip::wait_a_moment();
+            }
             Outcome::Markup(img, action) => match action {
-                MarkupAction::Copy => self.deliver(img, Origin::Shortcut, true),
-                MarkupAction::Edit => self.deliver(img, Origin::Editor, true),
+                MarkupAction::Copy => self.deliver(img, Origin::Shortcut),
+                MarkupAction::Edit => self.deliver(img, Origin::Editor),
                 MarkupAction::SaveAs => {
                     if let Some(path) = save_dialog(self.hwnd(), &self.settings(), None)
                         && let Err(e) = hdr::save(&img, &path, false)
@@ -457,48 +500,49 @@ impl App {
     }
 
     /// Copies, saves and announces a finished snip, or opens it in the editor.
-    fn deliver(self: &Rc<Self>, mut img: Image, origin: Origin, announce: bool) {
-        let started = Instant::now();
+    fn deliver(self: &Rc<Self>, mut img: Image, origin: Origin) {
         let s = self.settings();
         if s.border {
             img = with_border(&img, s.border_color, s.border_width);
         }
+        let img = Arc::new(img);
+        let saved = self.copy_and_save(img.clone(), origin == Origin::Shortcut);
+        if origin == Origin::Editor {
+            self.show_editor(Content::Image(Image::clone(&img), saved));
+        }
+    }
+
+    /// Returns where the picture will be saved.
+    fn copy_and_save(&self, img: Arc<dyn Picture>, announce: bool) -> Option<PathBuf> {
+        let started = Instant::now();
+        // Nothing takes less time than this, so it comes first.
+        let offer = clip::offer(img.clone(), true);
+        let s = self.settings();
         let stem = settings::timestamp_name("Screenshot");
         let saved = s.auto_save_shots.then(|| settings::unique_path(&s.shots_dir(), &stem, "png"));
-        if origin == Origin::Editor {
-            self.show_editor(Content::Image(img.clone(), saved.clone()));
-        }
+        let result = saved.clone();
         let work = Work::begin();
         std::thread::spawn(move || {
             let _work = work;
-            let (clip, png) = ClipImage::new(&img);
-            let (tx, copied) = std::sync::mpsc::channel();
-            run_on_ui(move || {
-                let Some(a) = app() else { return };
-                let copy = shell::copy_image(a.hwnd(), clip, true);
-                crate::trace!("on the clipboard after {:?}", started.elapsed());
-                if let Err(e) = &copy {
-                    crate::log!("copy failed: {e}");
-                }
-                let _ = tx.send(copy.is_ok());
-            });
+            let png = offer.compress();
+            crate::trace!("compressed after {:?}", started.elapsed());
             // Without auto save the notification still needs a file for its preview.
-            if saved.is_none() && origin != Origin::Shortcut {
+            if saved.is_none() && !announce {
                 return;
             }
             let target = saved.clone().unwrap_or_else(|| temp_shot(&stem));
             let _ = std::fs::create_dir_all(target.parent().unwrap());
-            let written = hdr::save_new(&img, &png, &target).map_err(|e| e.to_string());
+            let written = hdr::save_new(&*img, png, &target).map_err(|e| e.to_string());
             crate::trace!("saved after {:?}", started.elapsed());
             if let Err(e) = &written {
                 crate::log!("save failed: {e}");
             }
-            if origin == Origin::Shortcut && announce {
-                run_on_ui(move || {
-                    announce_shot(copied.try_recv().unwrap_or(false), written.is_ok(), saved.is_some(), &target)
-                });
+            if announce {
+                let copied = offer.copied();
+                run_on_ui(move || announce_shot(copied, written.is_ok(), saved.is_some(), &target));
             }
         });
+        result
     }
 
     pub fn extract_text(self: &Rc<Self>, img: Image) {
@@ -638,12 +682,21 @@ impl Handler for App {
                     app()?.snip_now(mode, shape, origin);
                 }
             }
-            WM_TIMER if wp.0 == TIMER_TRIM => {
+            WM_TIMER if wp.0 == TIMER_TRIM || wp.0 == TIMER_TRIM_AGAIN => {
                 // Restarted by every snip and closed window, so this only runs once things are quiet.
-                if self.overlay.try_borrow().is_ok_and(|o| o.is_none()) {
-                    let _ = unsafe { KillTimer(Some(hwnd), TIMER_TRIM) };
+                let quiet = !self.opening.get() && self.overlay.try_borrow().is_ok_and(|o| o.is_none());
+                if quiet || wp.0 == TIMER_TRIM_AGAIN {
+                    let _ = unsafe { KillTimer(Some(hwnd), wp.0) };
+                }
+                if quiet {
+                    clip::settle();
                     if let Some(gpu) = self.gpu.borrow_mut().as_mut() {
                         Gpu::trim(gpu);
+                    }
+                    // The driver takes a few milliseconds to notice what is free, and gives it back
+                    // only when asked after that.
+                    if wp.0 == TIMER_TRIM {
+                        unsafe { SetTimer(Some(hwnd), TIMER_TRIM_AGAIN, 100, None) };
                     }
                 }
             }
@@ -695,7 +748,7 @@ fn temp_shot(stem: &str) -> PathBuf {
             .filter(|f| f.path().extension().is_some_and(|e| e == "png"))
             .filter_map(|f| Some((f.metadata().ok()?.modified().ok()?, f.path())))
             .collect();
-        files.sort();
+        files.sort_unstable();
         for (_, path) in files.iter().rev().skip(40) {
             let _ = std::fs::remove_file(path);
         }
@@ -729,10 +782,13 @@ fn with_border(img: &Image, color: u32, width: u32) -> Image {
     let at = width as i32;
     out.blit(img, at, at);
     out.hdr = img.hdr.as_ref().map(|hdr| {
+        if hdr.data.is_empty() {
+            return Arc::new(hdr.moved(width));
+        }
         let px = Image { width: 1, height: 1, data: px.to_vec(), hdr: None };
         let mut data = hdr::from_sdr(&px, hdr.white).repeat(out.data.len() / 4);
         image::blit(&mut data, out.size(), &hdr.data, img.size(), at, at);
-        Arc::new(Hdr { white: hdr.white, data })
+        Arc::new(Hdr::new(hdr.white, data))
     });
     out
 }
@@ -763,6 +819,9 @@ pub fn save_dialog(owner: HWND, s: &Settings, current: Option<&Path>) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::gpu::Source;
+    use windows::Win32::Graphics::Direct3D11::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
 
     #[test]
     fn commands() {
@@ -786,5 +845,18 @@ mod tests {
         assert_eq!((img.width, img.height), (4, 4));
         assert_eq!(img.pixel(0, 0), [0x33, 0x22, 0x11, 255]);
         assert_eq!(img.pixel(1, 1), [0, 0, 0, 0]);
+
+        // Regions of an HDR picture move with it.
+        let gpu = Gpu::new().unwrap();
+        let tex = gpu.texture(2, 2, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D11_BIND_SHADER_RESOURCE).unwrap();
+        let light: Vec<u16> = [1.0f32, 2.0, 9.0, 0.5].iter().flat_map(|v| [hdr::to_half(*v), 0x3c00, 0x4000, 0]).collect();
+        unsafe { gpu.ctx.UpdateSubresource(&tex, 0, None, light.as_ptr().cast(), 16, 0) };
+        let view = crate::gpu::srv(&gpu.d3d, &tex).unwrap();
+        let samples = gpu.samples(Source { view: &view, x: 0, y: 0, w: 2, h: 2, white: Some(2.5) }, 1.0).unwrap();
+        let mut one = Image { width: 2, height: 2, data: vec![255; 16], hdr: Some(Arc::new(Hdr::new(2.5, light))) };
+        let want = with_border(&one, 0x112233, 3);
+        one.hdr = Some(Arc::new(Hdr { white: 2.5, data: Vec::new(), parts: vec![(0, 0, Arc::new(samples))] }));
+        let got = with_border(&one, 0x112233, 3);
+        assert!(hdr::to_png(&got, got.hdr.as_ref().unwrap()) == hdr::to_png(&want, want.hdr.as_ref().unwrap()));
     }
 }

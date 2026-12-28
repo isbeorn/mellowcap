@@ -250,8 +250,7 @@ fn codecs(hdr: bool) -> Vec<Codec> {
     if hdr {
         // HEVC plays on more devices. Windows may lack its decoder though, and then we could
         // not show the recording.
-        list.extend([HEVC, AV1]);
-        list.sort_by_key(|c| !can_decode(&c.format));
+        list.extend(if !can_decode(&HEVC.format) && can_decode(&AV1.format) { [AV1, HEVC] } else { [HEVC, AV1] });
     }
     // Hardware encoders reject some sizes, e.g. very small ones. Software then takes over.
     list.extend([H264, Codec { hardware: false, ..H264 }]);
@@ -396,24 +395,28 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
             writer,
             last: None,
             last_time: -SECOND,
+            converted: -SECOND,
             pace: Pace::default(),
             audio_frames: 0,
             size: (w, h),
             hdr,
         };
         let mut held: Option<Direct3D11CaptureFrame> = None;
+        // The last recorded picture, until the curve for highlights has caught up with it.
+        let mut settling: Option<Direct3D11CaptureFrame> = None;
         let mut result = Ok(());
         while !shared.stop.is_set() {
             let clock = &shared.clock;
             WaitForMultipleObjects(&[arrived, shared.stop.0], false, if held.is_some() { 4 } else { 30 });
             result = (|| {
-                let write = |encoder: &mut Encoder, frame: Direct3D11CaptureFrame, time| {
-                    let view = srv(&encoder.d3d, &frame_texture(&frame)?)?;
+                let write = |encoder: &mut Encoder, frame: &Direct3D11CaptureFrame, time| {
+                    let view = srv(&encoder.d3d, &frame_texture(frame)?)?;
                     let source = Source { view: &view, x, y, w: sw, h: sh, white: m.hdr.then_some(m.white) };
                     encoder.write_frame(&tonemapper, source, time)
                 };
                 while let Ok(frame) = pool.TryGetNextFrame() {
                     held = None;
+                    settling = None;
                     if clock.is_paused() {
                         continue;
                     }
@@ -423,7 +426,8 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
                     }
                     let time = clock.at(shown);
                     if encoder.pace.accepts(time) {
-                        write(&mut encoder, frame, time)?;
+                        write(&mut encoder, &frame, time)?;
+                        settling = (m.hdr && !hdr).then_some(frame);
                     } else {
                         held = Some(frame);
                     }
@@ -431,15 +435,21 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
                 encoder.write_audio(&rx)?;
                 if clock.is_paused() {
                     held = None;
+                    settling = None;
                     return Ok(());
                 }
                 let Some(now) = clock.now() else { return Ok(()) };
                 let since = now - encoder.last_time;
                 if since >= 2 * STEP && let Some(frame) = held.take() {
                     // Nothing newer came, so this is what the screen shows now.
-                    write(&mut encoder, frame, now)
+                    write(&mut encoder, &frame, now)?;
+                    settling = (m.hdr && !hdr).then_some(frame);
+                    Ok(())
                 } else if since > SECOND / 2 {
-                    encoder.repeat(now)
+                    match settling.take() {
+                        Some(frame) => write(&mut encoder, &frame, now),
+                        None => encoder.repeat(now),
+                    }
                 } else {
                     Ok(())
                 }
@@ -458,6 +468,9 @@ fn record(req: &RecordRequest, path: &Path, shared: &Arc<Shared>) -> Result<()> 
         let end = shared.clock.now().ok_or_else(|| Error::new(E_FAIL, "no frame was captured"))?;
         encoder.repeat(end)?;
         encoder.writer.sink.Finalize()?;
+        if hdr {
+            let _ = crate::hdr::write_white(path, m.white);
+        }
         if wants_hdr && !hdr {
             crate::app::run_on_ui(|| {
                 crate::hud::banner(tr("Recorded in SDR, this PC can't encode HDR", "In SDR aufgezeichnet, dieser PC kann kein HDR kodieren"))
@@ -474,6 +487,8 @@ struct Encoder {
     writer: Writer,
     last: Option<IMFSample>,
     last_time: i64,
+    /// Time of the last picture that did not only repeat another one.
+    converted: i64,
     pace: Pace,
     audio_frames: i64,
     size: (u32, u32),
@@ -523,7 +538,10 @@ impl Encoder {
             };
             let (luma, chroma) = (plane(one)?, plane(two)?);
             let target = Target::Yuv { luma: &luma, chroma: &chroma, hdr: self.hdr };
-            tonemapper.convert(&self.d3d, &self.ctx, source, target, self.size, 0.12)?;
+            // The curve follows changes by 12 % per frame, also when the screen changes less often.
+            let steps = ((time - self.converted) as f32 / STEP as f32).max(0.5);
+            tonemapper.convert(&self.d3d, &self.ctx, source, target, self.size, 1.0 - 0.88f32.powf(steps))?;
+            self.converted = time;
             self.submit(sample, time)
         }
     }

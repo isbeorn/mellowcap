@@ -3,6 +3,7 @@
 mod annot;
 mod app;
 mod capture;
+mod clip;
 mod deflate;
 mod editor;
 mod gpu;
@@ -14,6 +15,7 @@ mod hud;
 mod image;
 mod install;
 mod keys;
+mod layers;
 mod overlay;
 mod palette;
 mod player;
@@ -64,7 +66,7 @@ fn capture_to_file(args: &[String]) -> Result<()> {
         area = RECT { left: x, top: y, right: x + w, bottom: y + h };
     }
     let out = args.first().ok_or(windows::Win32::Foundation::E_INVALIDARG)?;
-    capture::cut(&gpu, &frames, area, false)?.save(std::path::Path::new(out))
+    capture::cut(&gpu, &frames, area, capture::Keep::Nothing)?.save(std::path::Path::new(out))
 }
 
 /// The shortcuts only work while the resident process runs, so a crash must not end it for
@@ -73,6 +75,7 @@ fn restart_after_crash() {
     let started = std::time::Instant::now();
     std::panic::set_hook(Box::new(move |info| {
         write_log(&format!("crash: {info}"));
+        clip::close_after_crash();
         if started.elapsed().as_secs() >= 20
             && let Ok(exe) = std::env::current_exe()
         {

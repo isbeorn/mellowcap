@@ -6,7 +6,7 @@ use crate::hdr::{self, Hdr, from_half, to_half};
 use crate::image::Image;
 use crate::ui::*;
 use std::collections::HashMap;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::Common::*;
@@ -86,7 +86,8 @@ pub struct Annotator {
     editing: Option<(usize, usize)>,
     /// Incremented on every change that affects the exported image.
     pub revision: u64,
-    mosaics: std::cell::RefCell<HashMap<(usize, [i32; 4]), Rc<Image>>>,
+    /// By picture and area. The weak reference keeps the address of the picture from being reused.
+    mosaics: std::cell::RefCell<HashMap<(usize, [i32; 4]), (Weak<Image>, Rc<Image>)>>,
 }
 
 fn bounds_of(a: Pt, b: Pt) -> Rect {
@@ -287,7 +288,7 @@ impl Annotator {
             width: src.height,
             height: src.width,
             data: rotated(&src.data, src.size()),
-            hdr: src.hdr.as_ref().map(|h| Arc::new(Hdr { white: h.white, data: rotated(&h.data, src.size()) })),
+            hdr: src.hdr.as_ref().map(|h| Arc::new(Hdr::new(h.white, rotated(&h.data, src.size())))),
         };
         let h = src.height as f32;
         self.state.base = Rc::new(out);
@@ -638,7 +639,7 @@ impl Annotator {
         let key = (Rc::as_ptr(base) as usize, [x0, y0, x1, y1]);
         let mut cache = self.mosaics.borrow_mut();
         if let Some(img) = cache.get(&key) {
-            return Some((area, img.clone()));
+            return Some((area, img.1.clone()));
         }
         let (bw, bh) = (((x1 - x0) / BLOCK).max(1), ((y1 - y0) / BLOCK).max(1));
         let mut out = Image::new(bw as u32, bh as u32);
@@ -667,12 +668,12 @@ impl Annotator {
                 }
             }
         }
-        out.hdr = base.hdr.as_ref().map(|h| Arc::new(Hdr { white: h.white, data: light }));
+        out.hdr = base.hdr.as_ref().map(|h| Arc::new(Hdr::new(h.white, light)));
         if cache.len() > 64 {
             cache.clear();
         }
         let out = Rc::new(out);
-        cache.insert(key, out.clone());
+        cache.insert(key, (Rc::downgrade(base), out.clone()));
         Some((area, out))
     }
 
@@ -696,7 +697,7 @@ impl Annotator {
                     (0..3).for_each(|i| p[i] = to_half(from_half(p[i]) / a));
                 }
             }
-            img.hdr = Some(Arc::new(Hdr { white: hdr.white, data }));
+            img.hdr = Some(Arc::new(Hdr::new(hdr.white, data)));
         }
         Ok(img)
     }
@@ -889,11 +890,27 @@ mod tests {
     }
 
     #[test]
+    fn blur_follows_the_picture() {
+        for i in 0..50 {
+            let mut a = blank(400, 100);
+            for (x, p) in Rc::make_mut(&mut a.state.base).data.chunks_exact_mut(4).enumerate() {
+                p[..3].fill(if x % 400 < 200 { 0 } else { 200 });
+            }
+            a.crop(0, 0, 200, 100);
+            let area = rect(10.0, 10.0, 60.0, 60.0);
+            assert_eq!(a.mosaic(area).unwrap().1.data[0], 0);
+            a.undo();
+            a.crop(200, 0, 200, 100);
+            assert_eq!(a.mosaic(area).unwrap().1.data[0], 200, "pixels of the first crop in round {i}");
+        }
+    }
+
+    #[test]
     fn rotation_four_times_is_identity() {
         let mut a = blank(5, 3);
         let base = Rc::make_mut(&mut a.state.base);
         base.data[4] = 7;
-        base.hdr = Some(Arc::new(Hdr { white: 1.0, data: base.data.iter().map(|v| *v as u16).collect() }));
+        base.hdr = Some(Arc::new(Hdr::new(1.0, base.data.iter().map(|v| *v as u16).collect())));
         let before = a.base().data.clone();
         for _ in 0..4 {
             a.rotate();
@@ -941,7 +958,7 @@ mod tests {
         stroke(&mut a, Tool::Pen, (10.0, 50.0), (60.0, 50.0));
         // The HDR side: the same stripes, but the bright ones at five times SDR white.
         let light = a.base().data.chunks_exact(4).flat_map(|p| [if p[0] == 0 { 0 } else { to_half(15.0) }; 4]).collect();
-        Rc::make_mut(&mut a.state.base).hdr = Some(Arc::new(Hdr { white: 3.0, data: light }));
+        Rc::make_mut(&mut a.state.base).hdr = Some(Arc::new(Hdr::new(3.0, light)));
         let img = a.export(&gpu).unwrap();
         let hdr = img.hdr.clone().unwrap();
         let at = |x: usize| [0, 1, 2].map(|c| from_half(hdr.data[(50 * 200 + x) * 4 + c]));

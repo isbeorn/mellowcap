@@ -3,7 +3,7 @@ use windows::Win32::Graphics::Direct3D::{Fxc::*, ID3DBlob};
 use windows::core::PCSTR;
 
 fn main() {
-    println!("cargo:rerun-if-changed=shaders/tonemap.hlsl");
+    println!("cargo:rerun-if-changed=shaders");
     println!("cargo:rerun-if-changed=assets/icon.ico");
     println!("cargo:rerun-if-changed=build.rs");
     let mut res = winresource::WindowsResource::new();
@@ -12,19 +12,21 @@ fn main() {
     res.set("ProductName", "Mellowcap");
     res.set_manifest(MANIFEST);
     res.compile().unwrap();
-    let src = fs::read("shaders/tonemap.hlsl").unwrap();
     let out = env::var("OUT_DIR").unwrap();
-    for (entry, target) in [
-        ("vs_main", "vs_5_0"),
-        ("ps_rgb", "ps_5_0"),
-        ("ps_luma", "ps_5_0"),
-        ("ps_chroma", "ps_5_0"),
-        ("cs_count", "cs_5_0"),
-        ("cs_connect", "cs_5_0"),
-        ("cs_spread", "cs_5_0"),
-        ("cs_spread_diagonal", "cs_5_0"),
-        ("cs_smooth", "cs_5_0"),
+    for (file, entry, target) in [
+        ("tonemap", "vs_main", "vs_5_0"),
+        ("tonemap", "ps_rgb", "ps_5_0"),
+        ("tonemap", "ps_luma", "ps_5_0"),
+        ("tonemap", "ps_chroma", "ps_5_0"),
+        ("tonemap", "cs_count", "cs_5_0"),
+        ("tonemap", "cs_connect", "cs_5_0"),
+        ("tonemap", "cs_spread", "cs_5_0"),
+        ("tonemap", "cs_spread_diagonal", "cs_5_0"),
+        ("tonemap", "cs_smooth", "cs_5_0"),
+        ("samples", "cs_samples", "cs_5_0"),
     ] {
+        let name = format!("{file}.hlsl\0");
+        let src = fs::read(format!("shaders/{file}.hlsl")).unwrap();
         let entry_z = format!("{entry}\0");
         let target_z = format!("{target}\0");
         let (mut code, mut errors): (Option<ID3DBlob>, Option<ID3DBlob>) = (None, None);
@@ -32,7 +34,7 @@ fn main() {
             D3DCompile(
                 src.as_ptr().cast(),
                 src.len(),
-                PCSTR(b"tonemap.hlsl\0".as_ptr()),
+                PCSTR(name.as_ptr()),
                 None,
                 None,
                 PCSTR(entry_z.as_ptr()),
@@ -50,7 +52,11 @@ fn main() {
             let text = errors.map(|b| String::from_utf8_lossy(&bytes(&b)).into_owned());
             panic!("{entry}: {}", text.unwrap_or_default());
         }
-        fs::write(Path::new(&out).join(format!("{entry}.cso")), bytes(&code.unwrap())).unwrap();
+        let code = code.unwrap();
+        // The reflection data and statistics are only for tools.
+        let strip = D3DCOMPILER_STRIP_REFLECTION_DATA.0 | D3DCOMPILER_STRIP_DEBUG_INFO.0 | D3DCOMPILER_STRIP_TEST_BLOBS.0;
+        let code = unsafe { D3DStripShader(code.GetBufferPointer(), code.GetBufferSize(), strip as u32) }.unwrap();
+        fs::write(Path::new(&out).join(format!("{entry}.cso")), bytes(&code)).unwrap();
     }
 }
 

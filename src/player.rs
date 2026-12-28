@@ -61,7 +61,7 @@ impl Player {
             let (d3d, ctx) = create_device(None, true)?;
             // The media engine would show HDR videos far too dark.
             let tonemapper =
-                if is_hdr(path) { Some((ToneMapper::new(&d3d)?, hdr::usual_white())) } else { None };
+                if is_hdr(path) { Some((ToneMapper::new(&d3d)?, hdr::white_of(path))) } else { None };
             let _ = d3d.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true);
             let (mut token, mut manager) = (0, None);
             MFCreateDXGIDeviceManager(&mut token, &mut manager)?;
@@ -291,7 +291,11 @@ pub fn trim(src: &Path, dst: &Path, from: f64, to: f64) -> Result<()> {
         let _ = std::fs::remove_file(dst);
         return Err(Error::new(E_FAIL, "this video cannot be trimmed"));
     }
-    prepared.TranscodeAsync()?.join()
+    prepared.TranscodeAsync()?.join()?;
+    if let Some(white) = hdr::read_white(src) {
+        let _ = hdr::write_white(dst, white);
+    }
+    Ok(())
 }
 
 /// Exports up to 30 seconds as an animated GIF. Blocks, runs on a worker.
@@ -307,7 +311,7 @@ pub fn export_gif(src: &Path, dst: &Path, high: bool) -> Result<()> {
         let reader = MFCreateSourceReaderFromURL(&HSTRING::from(src), &attrs)?;
         let stream = VIDEO;
         // Windows would tint HDR videos on the way to RGB.
-        let hdr = if is_hdr(src) { Some((Gpu::new()?, hdr::usual_white())) } else { None };
+        let hdr = if is_hdr(src) { Some((Gpu::new()?, hdr::white_of(src))) } else { None };
         let native = reader.GetNativeMediaType(stream, 0)?.GetUINT64(&MF_MT_FRAME_SIZE)?;
         let (w, h) = ((native >> 32) as u32, native as u32);
         let f = (max_side as f64 / w.max(h) as f64).min(1.0);
@@ -410,7 +414,7 @@ fn read_p010(sample: &IMFSample, pitch: usize, gpu: &Gpu, white: f32, w: u32, h:
         buffer.Lock(&mut p, None, Some(&mut len))?;
         let data = hdr::from_p010(std::slice::from_raw_parts(p, len as usize), pitch, (w, h));
         buffer.Unlock()?;
-        hdr::to_sdr(gpu, (w, h), &Hdr { white, data })
+        hdr::to_sdr(gpu, (w, h), &Hdr::new(white, data))
     }
 }
 

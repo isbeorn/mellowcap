@@ -1,25 +1,28 @@
 //! Clipboard, toasts, OCR, sharing and other hand-offs to Windows.
 
+use crate::clip::{Global, set_clipboard};
 use crate::image::{Image, rows};
 use crate::settings::tr;
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering::*};
+use std::time::{Duration, Instant};
 use windows::ApplicationModel::DataTransfer::*;
 use windows::Data::Xml::Dom::XmlDocument;
 use windows::Foundation::TypedEventHandler;
-use windows::Graphics::Imaging::{BitmapPixelFormat, SoftwareBitmap};
+use windows::Graphics::Imaging::{BitmapBufferAccessMode, BitmapPixelFormat, SoftwareBitmap};
 use windows::Media::Ocr::OcrEngine;
 use windows::Storage::{IStorageItem, StorageFile};
 use windows::UI::Notifications::*;
 use windows::Win32::Foundation::*;
-use windows::Win32::Graphics::Gdi::*;
+use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmFlush, DwmGetWindowAttribute};
 use windows::Win32::System::Com::*;
 use windows::Win32::System::DataExchange::*;
 use windows::Win32::System::Memory::*;
 use windows::Win32::System::Ole::*;
-use windows::Win32::System::WinRT::IBufferByteAccess;
+use windows::Win32::System::Threading::*;
+use windows::Win32::System::WinRT::IMemoryBufferByteAccess;
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
@@ -27,124 +30,9 @@ use windows::core::*;
 
 pub const AUMID: &str = "Mellowcap.SnippingTool";
 
-/// Memory for the clipboard, which takes it over.
-struct Global(HGLOBAL);
-
-unsafe impl Send for Global {}
-
-impl Global {
-    fn new(len: usize, write: impl FnOnce(&mut [u8])) -> Result<Self> {
-        unsafe {
-            let memory = Self(GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, len.max(1))?);
-            let p = GlobalLock(memory.0) as *mut u8;
-            if p.is_null() {
-                return Err(Error::from_thread());
-            }
-            write(std::slice::from_raw_parts_mut(p, len));
-            let _ = GlobalUnlock(memory.0);
-            Ok(memory)
-        }
-    }
-
-    fn from(bytes: &[u8]) -> Result<Self> {
-        Self::new(bytes.len(), |out| out.copy_from_slice(bytes))
-    }
-}
-
-impl Drop for Global {
-    fn drop(&mut self) {
-        let _ = unsafe { GlobalFree(Some(self.0)) };
-    }
-}
-
-fn set_clipboard(owner: HWND, formats: Vec<(u32, Global)>) -> Result<()> {
-    unsafe {
-        // Another application may hold the clipboard for a moment.
-        let mut tries = 0;
-        while let Err(e) = OpenClipboard(Some(owner)) {
-            tries += 1;
-            if tries > 40 {
-                return Err(e);
-            }
-            std::thread::sleep(std::time::Duration::from_millis(5));
-        }
-        let result = (|| {
-            EmptyClipboard()?;
-            for (format, memory) in formats {
-                SetClipboardData(format, Some(HANDLE(memory.0.0)))?;
-                std::mem::forget(memory);
-            }
-            Ok(())
-        })();
-        let _ = CloseClipboard();
-        result
-    }
-}
-
-/// Bottom-up 32-bit DIB. Transparent areas become white because DIB consumers ignore alpha.
-fn write_dib(img: &Image, out: &mut [u8]) {
-    let header = BITMAPINFOHEADER {
-        biSize: size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: img.width as i32,
-        biHeight: img.height as i32,
-        biPlanes: 1,
-        biBitCount: 32,
-        biCompression: BI_RGB.0,
-        biSizeImage: img.data.len() as u32,
-        ..Default::default()
-    };
-    let (head, pixels) = out.split_at_mut(size_of::<BITMAPINFOHEADER>());
-    head.copy_from_slice(unsafe { std::slice::from_raw_parts((&raw const header).cast(), size_of::<BITMAPINFOHEADER>()) });
-    let opaque = img.is_opaque();
-    rows(pixels, img.stride(), |y, out| {
-        let row = &img.data[(img.height as usize - 1 - y) * img.stride()..][..img.stride()];
-        if opaque {
-            return out.copy_from_slice(row);
-        }
-        for (o, p) in out.chunks_exact_mut(4).zip(row.chunks_exact(4)) {
-            let a = p[3] as u32;
-            let mix = |c: u8| ((c as u32 * a + 255 * (255 - a) + 127) / 255) as u8;
-            o.copy_from_slice(&[mix(p[0]), mix(p[1]), mix(p[2]), 255]);
-        }
-    });
-}
-
-fn dib_size(img: &Image) -> usize {
-    size_of::<BITMAPINFOHEADER>() + img.data.len()
-}
-
-/// Clipboard data prepared off the UI thread.
-pub struct ClipImage {
-    dib: Result<Global>,
-    png: Result<Global>,
-}
-
-impl ClipImage {
-    /// Also returns the PNG file, which doesn't have to be compressed again for saving.
-    pub fn new(img: &Image) -> (Self, Vec<u8>) {
-        std::thread::scope(|s| {
-            let dib = s.spawn(|| Global::new(dib_size(img), |out| write_dib(img, out)));
-            let png = img.to_png();
-            (Self { dib: dib.join().expect("bitmap"), png: Global::from(&png) }, png)
-        })
-    }
-}
-
-/// `keep` is false for copies the user didn't ask for. They stay out of the clipboard history
-/// and of the clipboard that Windows shares between devices.
-pub fn copy_image(owner: HWND, clip: ClipImage, keep: bool) -> Result<()> {
-    let format = |name| unsafe { RegisterClipboardFormatW(name) };
-    let mut formats = vec![(CF_DIB.0 as u32, clip.dib?), (format(w!("PNG")), clip.png?)];
-    if !keep {
-        formats.push((format(w!("CanIncludeInClipboardHistory")), Global::from(&[0; 4])?));
-        formats.push((format(w!("CanUploadToCloudClipboard")), Global::from(&[0; 4])?));
-    }
-    set_clipboard(owner, formats)
-}
-
 pub fn copy_text(owner: HWND, text: &str) -> Result<()> {
     let bytes: Vec<u8> = text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect();
-    set_clipboard(owner, vec![(CF_UNICODETEXT.0 as u32, Global::from(&bytes)?)])
+    set_clipboard(owner, vec![(CF_UNICODETEXT.0 as u32, Some(Global::from(&bytes)?))])
 }
 
 pub fn clipboard_text(owner: HWND) -> Option<String> {
@@ -173,7 +61,7 @@ pub fn copy_file(owner: HWND, path: &Path) -> Result<()> {
     let mut bytes =
         unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), size_of::<DROPFILES>()) }.to_vec();
     bytes.extend(path.to_string_lossy().encode_utf16().chain([0, 0]).flat_map(u16::to_le_bytes));
-    set_clipboard(owner, vec![(CF_HDROP.0 as u32, Global::from(&bytes)?)])
+    set_clipboard(owner, vec![(CF_HDROP.0 as u32, Some(Global::from(&bytes)?))])
 }
 
 fn xml_escape(s: &str) -> String {
@@ -209,21 +97,117 @@ pub fn url_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
+#[derive(Clone)]
+struct Toast {
+    toast: ToastNotification,
+    /// False once Windows says that it is gone. Not every version does.
+    visible: Arc<AtomicBool>,
+    since: Instant,
+}
+
 thread_local! {
-    /// The last notification and whether it can still be on screen.
-    static TOAST: RefCell<Option<(ToastNotification, Arc<AtomicBool>)>> = const { RefCell::new(None) };
+    /// The last notification.
+    static TOAST: RefCell<Option<Toast>> = const { RefCell::new(None) };
 }
 
 fn notifier() -> Result<ToastNotifier> {
     ToastNotificationManager::CreateToastNotifierWithId(&AUMID.into())
 }
 
-/// Removes our last notification if it is still on screen, so it doesn't end up in a capture.
-/// Returns true if there was one. Windows needs a moment to remove it.
-pub fn hide_toast() -> bool {
-    TOAST.take().is_some_and(|(toast, visible)| {
-        visible.load(Acquire) && notifier().and_then(|n| n.Hide(&toast)).is_ok()
-    })
+/// What Windows does with notifications at the moment.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum ToastArea {
+    /// The window for them can't be found.
+    Unknown,
+    /// Windows keeps the window in between, but cloaked or without a height.
+    Empty,
+    Shown(RECT),
+}
+
+pub fn toast_area() -> ToastArea {
+    let (mut last, mut area) = (None, ToastArea::Unknown);
+    // Limited because the order of the windows can change meanwhile.
+    for _ in 0..500 {
+        unsafe {
+            let Ok(hwnd) = FindWindowExW(None, last, w!("Windows.UI.Core.CoreWindow"), None) else { break };
+            last = Some(hwnd);
+            if !belongs_to_shell(hwnd) {
+                continue;
+            }
+            area = ToastArea::Empty;
+            let (mut cloaked, mut r) = (0u32, RECT::default());
+            let _ = DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED, (&raw mut cloaked).cast(), 4);
+            let _ = GetWindowRect(hwnd, &mut r);
+            if cloaked == 0 && r.right > r.left && r.bottom > r.top && IsWindowVisible(hwnd).as_bool() {
+                return ToastArea::Shown(r);
+            }
+        }
+    }
+    area
+}
+
+unsafe fn belongs_to_shell(hwnd: HWND) -> bool {
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false };
+        let process = Owned::new(process);
+        let (mut name, mut len) = ([0u16; 260], 260);
+        QueryFullProcessImageNameW(*process, PROCESS_NAME_WIN32, PWSTR(name.as_mut_ptr()), &mut len).is_ok()
+            && String::from_utf16_lossy(&name[..len as usize]).ends_with("\\ShellExperienceHost.exe")
+    }
+}
+
+/// Whether Windows shows a notification on this part of the desktop.
+pub fn toast_covers(area: RECT) -> bool {
+    matches!(toast_area(), ToastArea::Shown(r) if crate::capture::intersect(r, area).is_some())
+}
+
+/// Whether our last notification can still be on screen or about to appear.
+pub fn toast_pending() -> bool {
+    // Not every version of Windows says when it is gone.
+    let recent = |t: &Toast| t.visible.load(Acquire) && t.since.elapsed().as_secs() < 90;
+    TOAST.with_borrow(|t| t.as_ref().is_some_and(recent))
+}
+
+/// Removes our last notification if it can still be on screen and waits until it is gone, so
+/// that it doesn't end up in a capture. One that is only announced can still slide in, so look
+/// again after the capture. Returns false if it stays.
+pub fn clear_toast() -> bool {
+    let Some(Toast { toast, visible, since }) = TOAST.with_borrow(Clone::clone) else { return true };
+    let mut seconds = 5u32;
+    let _ = unsafe {
+        SystemParametersInfoW(SPI_GETMESSAGEDURATION, 0, Some((&raw mut seconds).cast()), Default::default())
+    };
+    let (age, usual) = (since.elapsed(), Duration::from_secs(seconds as u64 + 2));
+    // Others can hold it up, so look for it a while longer.
+    let late = || age < usual + Duration::from_secs(60) && matches!(toast_area(), ToastArea::Shown(_));
+    if !visible.load(Acquire) || !(age < usual || late()) {
+        return true;
+    }
+    let start = Instant::now();
+    // After its time it is probably another panel of the shell, which stays.
+    let limit = if age < usual { 250 } else { 100 };
+    let mut calls = 0;
+    let gone = loop {
+        let waited = start.elapsed();
+        // Again now and then, because Windows ignores it for one that is only about to appear.
+        if waited.as_millis() >= calls * 20 {
+            calls += 1;
+            let _ = notifier().and_then(|n| n.Hide(&toast));
+        }
+        match toast_area() {
+            ToastArea::Empty => break true,
+            // Windows takes up to 20 ms to remove it.
+            ToastArea::Unknown if waited.as_millis() >= 60 => break true,
+            ToastArea::Shown(_) if waited.as_millis() >= limit => break false,
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    };
+    // The compositor still has to take it off the screen.
+    let _ = unsafe { DwmFlush() };
+    gone
 }
 
 /// Shows a notification. Clicking it opens `open` in the editor, also after a restart, because
@@ -252,14 +236,19 @@ pub fn toast(title: &str, body: &str, open: Option<&Path>, image: bool, button: 
     let toast = ToastNotification::CreateToastNotification(&doc)?;
     toast.SetTag(h!("snip"))?;
     let visible = Arc::new(AtomicBool::new(true));
-    let shown = visible.clone();
+    let (dismissed, failed) = (visible.clone(), visible.clone());
     toast.Dismissed(&TypedEventHandler::new(move |_, _| {
-        shown.store(false, Release);
+        dismissed.store(false, Release);
         Ok(())
     }))?;
-    notifier()?.Show(&toast)?;
-    TOAST.set(Some((toast, visible)));
-    Ok(())
+    toast.Failed(&TypedEventHandler::new(move |_, _| {
+        failed.store(false, Release);
+        Ok(())
+    }))?;
+    let notifier = notifier()?;
+    // Before it is shown, so that a snip never misses one that is just sliding in.
+    TOAST.set(Some(Toast { toast: toast.clone(), visible, since: Instant::now() }));
+    notifier.Show(&toast)
 }
 
 /// Recognizes text with the OCR languages installed in Windows. Blocks, so call it on a worker.
@@ -270,41 +259,47 @@ pub fn recognize_text(img: &Image) -> Result<Vec<String>> {
         return Err(Error::new(E_INVALIDARG, tr("This region is too large", "Dieser Bereich ist zu groß")));
     }
     // Small UI text is recognized far better at twice its size.
-    let img = if img.width * 2 <= max && img.height * 2 <= max { &double(img) } else { img };
-    let buffer = windows::Storage::Streams::Buffer::Create(img.data.len() as u32)?;
-    buffer.SetLength(img.data.len() as u32)?;
-    unsafe {
-        let p = buffer.cast::<IBufferByteAccess>()?.Buffer()?;
-        std::ptr::copy_nonoverlapping(img.data.as_ptr(), p, img.data.len());
+    let double = img.width * 2 <= max && img.height * 2 <= max;
+    let (w, h) = if double { (img.width * 2, img.height * 2) } else { img.size() };
+    let bmp = SoftwareBitmap::Create(BitmapPixelFormat::Bgra8, w as i32, h as i32)?;
+    {
+        let lock = bmp.LockBuffer(BitmapBufferAccessMode::Write)?;
+        let plane = lock.GetPlaneDescription(0)?;
+        let memory = lock.CreateReference()?;
+        let (mut p, mut len) = (std::ptr::null_mut(), 0);
+        let (first, stride) = (plane.StartIndex as usize, plane.Stride as usize);
+        let out = unsafe {
+            memory.cast::<IMemoryBufferByteAccess>()?.GetBuffer(&mut p, &mut len)?;
+            std::slice::from_raw_parts_mut(p, len as usize)
+        };
+        let row = w as usize * 4;
+        rows(&mut out[first..][..(h as usize - 1) * stride + row], stride, |y, out| {
+            if double {
+                double_row(img, y, &mut out[..row]);
+            } else {
+                out[..row].copy_from_slice(&img.data[y * row..][..row]);
+            }
+        });
+        memory.Close()?;
+        lock.Close()?;
     }
-    let bmp =
-        SoftwareBitmap::CreateCopyFromBuffer(&buffer, BitmapPixelFormat::Bgra8, img.width as i32, img.height as i32)?;
     let result = engine.RecognizeAsync(&bmp)?.join()?;
     Ok(result.Lines()?.into_iter().filter_map(|l| l.Text().ok()).map(|t| t.to_string()).collect())
 }
 
-fn double(img: &Image) -> Image {
-    let mut out = Image::new(img.width * 2, img.height * 2);
-    let (sw, sh) = (img.width as i32, img.height as i32);
-    for y in 0..out.height as i32 {
-        for x in 0..out.width as i32 {
-            // Bilinear with weights 1/4 and 3/4.
-            let (x0, y0) = ((x - 1).div_euclid(2), (y - 1).div_euclid(2));
-            let (fx, fy) = (if x & 1 == 1 { 1 } else { 3 }, if y & 1 == 1 { 1 } else { 3 });
-            let px = |dx: i32, dy: i32| {
-                let (x, y) = ((x0 + dx).clamp(0, sw - 1) as usize, (y0 + dy).clamp(0, sh - 1) as usize);
-                (y * sw as usize + x) * 4
-            };
-            let at = [px(0, 0), px(1, 0), px(0, 1), px(1, 1)];
-            let w = [(4 - fx) * (4 - fy), fx * (4 - fy), (4 - fx) * fy, fx * fy];
-            let o = (y as usize * out.width as usize + x as usize) * 4;
-            for c in 0..4 {
-                let sum: i32 = (0..4).map(|i| img.data[at[i] + c] as i32 * w[i]).sum();
-                out.data[o + c] = ((sum + 8) / 16) as u8;
-            }
+/// Row `y` of the picture at twice its size, bilinear with weights of 1/4 and 3/4.
+fn double_row(img: &Image, y: usize, out: &mut [u8]) {
+    let near = |v: usize, max: u32| ((v as isize - 1).div_euclid(2).max(0) as usize, v.div_ceil(2).min(max as usize - 1));
+    let weight = |v: usize| if v & 1 == 1 { 1 } else { 3 };
+    let ((top, bottom), fy) = (near(y, img.height), weight(y));
+    let (a, b) = (&img.data[top * img.stride()..][..img.stride()], &img.data[bottom * img.stride()..][..img.stride()]);
+    for (x, o) in out.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let ((left, right), fx) = (near(x, img.width), weight(x));
+        for (c, o) in o.iter_mut().enumerate() {
+            let mix = |row: &[u8]| row[left * 4 + c] as u32 * (4 - fx) + row[right * 4 + c] as u32 * fx;
+            *o = ((mix(a) * (4 - fy) + mix(b) * fy + 8) / 16) as u8;
         }
     }
-    out
 }
 
 pub fn open_with_shell(target: &str, args: &str, verb: PCWSTR) {
@@ -396,12 +391,26 @@ mod tests {
         assert_eq!(url_decode(&url_encode(s)), s);
         assert_eq!(url_decode("100%"), "100%");
     }
+}
 
-    #[test]
-    fn dib_is_bottom_up_and_flattens_alpha() {
-        let img = Image { width: 1, height: 2, data: vec![1, 2, 3, 255, 0, 0, 0, 0], hdr: None };
-        let mut dib = vec![0; dib_size(&img)];
-        write_dib(&img, &mut dib);
-        assert_eq!(&dib[40..], &[255, 255, 255, 255, 1, 2, 3, 255]);
+#[test]
+fn doubled_rows_are_bilinear() {
+    let (w, h) = (7u32, 5u32);
+    let img = Image { width: w, height: h, data: (0..w * h * 4).map(|i| (i * 7919 % 253) as u8).collect(), hdr: None };
+    for y in 0..h as i32 * 2 {
+        let mut row = vec![0; w as usize * 8];
+        double_row(&img, y as usize, &mut row);
+        for x in 0..w as i32 * 2 {
+            // Position in the original, in quarters of a pixel from the centre of the first one.
+            let at = |v: i32, max: u32, c: i32| if (v * 2 - 1).div_euclid(4) + c < 0 { 0 } else { ((v * 2 - 1).div_euclid(4) + c).min(max as i32 - 1) as u32 };
+            let part = |v: i32| (v * 2 - 1).rem_euclid(4);
+            for c in 0..4 {
+                let p = |i, j| img.pixel(at(x, w, i), at(y, h, j))[c] as i32;
+                let top = p(0, 0) * (4 - part(x)) + p(1, 0) * part(x);
+                let bottom = p(0, 1) * (4 - part(x)) + p(1, 1) * part(x);
+                let want = (top * (4 - part(y)) + bottom * part(y) + 8) / 16;
+                assert_eq!(row[x as usize * 4 + c] as i32, want, "{x},{y}");
+            }
+        }
     }
 }

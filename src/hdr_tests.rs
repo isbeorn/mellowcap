@@ -108,8 +108,8 @@ fn hdr_content_is_never_missed() {
         let last = data.len() - 4;
         data[last..].copy_from_slice(&half(colour));
         assert_eq!(crate::hdr::has_content(&data, white), content, "{colour:?}");
-        crate::hdr::to_sdr(&gpu, (w as u32, h as u32), &crate::hdr::Hdr { white, data }).unwrap();
-        assert_eq!(gpu.exceeds_sdr().unwrap(), content, "{colour:?} on the graphics card");
+        crate::hdr::to_sdr(&gpu, (w as u32, h as u32), &crate::hdr::Hdr::new(white, data)).unwrap();
+        assert_eq!(gpu.read_peak().unwrap().wait().unwrap().exceeds_sdr(), content, "{colour:?} on the graphics card");
     }
 }
 
@@ -178,12 +178,12 @@ fn hdr_content_is_kept() {
         }
     };
     let (frame, ..) = show(&gpu, m, true, |c| bright(c, m.white));
-    assert!(capture::cut(&gpu, &[frame], area(m.rect), true).unwrap().hdr.is_none());
+    assert!(capture::cut(&gpu, &[frame], area(m.rect), capture::Keep::Colours).unwrap().hdr.is_none());
 
     let (frame, ..) = show(&gpu, m, true, |c| bright(c, m.white * 2.0));
     let frames = [frame];
-    assert!(capture::cut(&gpu, &frames, area(m.rect), false).unwrap().hdr.is_none());
-    let img = capture::cut(&gpu, &frames, area(m.rect), true).unwrap();
+    assert!(capture::cut(&gpu, &frames, area(m.rect), capture::Keep::Nothing).unwrap().hdr.is_none());
+    let img = capture::cut(&gpu, &frames, area(m.rect), capture::Keep::Colours).unwrap();
     let hdr = img.hdr.as_ref().unwrap();
     let at = |x: usize, y: usize| [0, 1, 2].map(|c| from_half(hdr.data[(y * W as usize + x) * 4 + c]));
     let gray = crate::ui::srgb_to_linear(128.0 / 255.0) * m.white;
@@ -197,7 +197,7 @@ fn hdr_content_is_kept() {
     let _plain = open(&gpu, other, false, |c| c.fill(rect(0.0, 0.0, W as f32, H as f32), rgb(0x808080)));
     let frames = [capture::grab(&gpu, m).unwrap(), capture::grab(&gpu, other).unwrap()];
     let all = capture::union(m.rect, other.rect);
-    let img = capture::cut(&gpu, &frames, all, true).unwrap();
+    let img = capture::cut(&gpu, &frames, all, capture::Keep::Colours).unwrap();
     let hdr = img.hdr.as_ref().unwrap();
     let at = |r: RECT, x: i32, y: i32| {
         let (x, y) = (r.left - all.left + 40 + x, r.top - all.top + 40 + y);

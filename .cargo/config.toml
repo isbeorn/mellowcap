@@ -1,3 +1,8 @@
 # Builds the C runtime into the exe. A clean Windows doesn't have vcruntime140.dll.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "target-feature=+crt-static"]
+# The Universal C runtime is part of Windows and stays outside.
+rustflags = [
+  "-C", "target-feature=+crt-static",
+  "-C", "link-arg=/NODEFAULTLIB:libucrt.lib",
+  "-C", "link-arg=/DEFAULTLIB:ucrt.lib",
+]

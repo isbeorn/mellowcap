@@ -2,19 +2,21 @@
 
 use crate::annot::{Annotator, Pt, Tool, snap, upload};
 use crate::app::{self, App, Origin};
+use crate::clip;
 use crate::gpu::Gpu;
 use crate::hdr;
 use crate::image::Image;
 use crate::overlay::{Mode, Shape};
 use crate::player::{self, Player};
 use crate::settings::{self, Settings, tr};
-use crate::shell::{self, ClipImage, Dialog};
+use crate::shell::{self, Dialog};
 use crate::toolbox;
 use crate::ui::*;
 use crate::win::{self, Create, Handler, mouse_pos, set_cursor};
 use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
+use std::sync::Arc;
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Direct2D::*;
 use windows::Win32::Graphics::Dwm::*;
@@ -595,15 +597,12 @@ impl Editor {
                 let mut st = self.st.borrow_mut();
                 st.copied_revision = st.marks.as_ref().map_or(0, |a| a.revision);
             }
+            let offer = clip::offer(Arc::new(img), announce);
             std::thread::spawn(move || {
-                let (clip, _) = ClipImage::new(&img);
-                app::run_on_ui(move || {
-                    if let Some(a) = app::app()
-                        && let Err(e) = shell::copy_image(a.hwnd(), clip, announce)
-                    {
-                        crate::log!("copy failed: {e}");
-                    }
-                });
+                offer.compress();
+                // Long enough for a quick paste. The editor can stay open for hours.
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                clip::settle();
             });
         }
         if announce {
@@ -973,9 +972,11 @@ impl Editor {
     fn key(&self, vk: VIRTUAL_KEY) -> bool {
         let ctrl = win::key_down(VK_CONTROL);
         let shift = win::key_down(VK_SHIFT);
-        {
+        let typing = {
             let st = &mut *self.st.borrow_mut();
-            if let Some(a) = st.marks.as_mut().filter(|a| a.is_editing_text()) {
+            let text = st.marks.as_mut().filter(|a| a.is_editing_text());
+            let typing = text.is_some();
+            if let Some(a) = text {
                 if vk == VK_ESCAPE {
                     a.finish_text();
                 } else if ctrl && vk == VK_V {
@@ -985,9 +986,12 @@ impl Editor {
                 } else if !a.text_key(vk.0) && !ctrl {
                     return false;
                 }
-                self.redraw();
-                return true;
             }
+            typing
+        };
+        if typing {
+            self.changed();
+            return true;
         }
         let (image, video, crop) = {
             let st = self.st.borrow();
@@ -1004,7 +1008,7 @@ impl Editor {
                 if let Some(a) = self.st.borrow_mut().marks.as_mut() {
                     a.set_tool(Tool::Blur);
                 }
-                self.redraw();
+                self.changed();
             }
             VK_Z | VK_Y if ctrl => {
                 if let Some(a) = self.st.borrow_mut().marks.as_mut() {
@@ -1691,7 +1695,11 @@ impl Handler for Editor {
                 }
                 TIMER_COPY => {
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_COPY) };
-                    self.copy(false);
+                    // Copying would end the text. The change after it copies again.
+                    let editing = self.st.borrow().marks.as_ref().is_some_and(|a| a.is_editing_text());
+                    if !editing {
+                        self.copy(false);
+                    }
                 }
                 TIMER_NOTE => {
                     let _ = unsafe { KillTimer(Some(hwnd), TIMER_NOTE) };

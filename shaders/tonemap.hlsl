@@ -40,10 +40,9 @@ static const int LEVELS = 8;          // also in gpu.rs
 static const int WHITE_LEVEL = 3;     // the level of SDR white, level 0 is the knee
 static const float REACH = 24;        // tiles until the highlight curve has faded out
 
-float3 load_linear(int2 p)
+// Limits a colour to what the conversion can handle.
+float3 fit(float3 c)
 {
-    p = clamp(p, int2(0, 0), src_size - 1) + src_origin;
-    float3 c = src.Load(int3(p, 0)).rgb / white;
     c = (c == c) ? c : 0;                         // NaN guard
     c = min(c, 10000.0 / 80.0);
     // Colours outside BT.709 have negative components: desaturate just enough to fit.
@@ -54,6 +53,12 @@ float3 load_linear(int2 p)
         c = max(y + (c - y) * (y / max(y - lo, 1e-6)), 0);
     }
     return c;
+}
+
+float3 load_linear(int2 p)
+{
+    p = clamp(p, int2(0, 0), src_size - 1) + src_origin;
+    return fit(src.Load(int3(p, 0)).rgb / white);
 }
 
 float3 encode_srgb(float3 c)
@@ -92,15 +97,15 @@ void cs_count(uint3 id : SV_DispatchThreadID)
     int i;
     [unroll] for (i = 0; i < LEVELS; i++) count[i] = 0;
     [loop] for (int y = 0; y < TILE; y++)
-        [loop] for (int x = 0; x < TILE; x++)
+        [unroll] for (int x = 0; x < TILE; x++)
         {
             int2 p = tile * TILE + int2(x, y);
             if (any(p >= src_size)) continue;
-            float3 c = load_linear(p);
+            float3 r = src.Load(int3(p + src_origin, 0)).rgb / white;
+            float3 c = fit(r);
             float v = max3(c);
             m = max(m, v);
             // More than 1.01 where `hdr::has_content` finds a pixel.
-            float3 r = src.Load(int3(p + src_origin, 0)).rgb / white;
             above = max(above, max(min(r.r, min(r.g, r.b)), max3(r) * 1.01 / 1.25));
             sdr += is_sdr_colour(c) ? 1 : 0;
             float e = encode(v);
@@ -130,7 +135,8 @@ float2 cell(int2 tile, int level)
 void cs_connect(uint3 id : SV_DispatchThreadID)
 {
     int2 tile = id.xy;
-    if (any(tile >= tiles)) return;
+    // Without highlights there is no curve to spread.
+    if (any(tile >= tiles) || global_peak() <= 1) return;
     bool window = false;
     [loop] for (int y = -1; y <= 1; y++)
         [loop] for (int x = -1; x <= 1; x++)
@@ -144,30 +150,32 @@ void cs_connect(uint3 id : SV_DispatchThreadID)
     {
         float2 c = cell(tile, level);
         float open = window && level <= WHITE_LEVEL ? 0 : c.x;
-        cells_out[int2(tile.x, tile.y + level * tiles.y)] = float2(c.x, smoothstep(0.04, 0.2, open));
+        int2 p = int2(tile.x, tile.y + level * tiles.y);
+        cells_out[p] = float2(c.x, smoothstep(0.04, 0.2, open));
+        grid_out[p] = 0;
     }
 }
 
 // Everything brighter than SDR white needs the curve in any case. All of it gets the same one,
-// so that brighter areas stay brighter.
+// so that brighter areas stay brighter. It passes on as much as `cs_connect` found.
 float own_weight(int level) { return level > WHITE_LEVEL ? 1 : 0; }
 
 float passed_on(int2 tile, int level)
 {
     if (any(tile < 0) || any(tile >= tiles) || level < 0 || level >= LEVELS) return 0;
+    if (level > WHITE_LEVEL) return cell(tile, level).y;
     return grid_in.Load(int3(tile.x, tile.y + level * tiles.y, 0));
 }
 
 // One step of spreading the curve to connected cells.
 void spread(int2 tile, int2 a, int2 b, float distance)
 {
-    if (any(tile >= tiles)) return;
-    float peak = global_peak();
-    [loop] for (int level = 0; level < LEVELS; level++)
+    if (any(tile >= tiles) || global_peak() <= 1) return;
+    [loop] for (int level = 0; level <= WHITE_LEVEL; level++)
     {
         float2 c = cell(tile, level);
         float w = 0;
-        if (peak > 1 && c.y > 0)
+        if (c.y > 0)
         {
             w = max(passed_on(tile, level - 1), passed_on(tile, level + 1));
             [loop] for (int d = -1; d <= 1; d++)
@@ -176,7 +184,7 @@ void spread(int2 tile, int2 a, int2 b, float distance)
                                  max(passed_on(tile + b, level + d), passed_on(tile - b, level + d)));
                 w = max(w, side - distance / REACH);
             }
-            w = min(max(w, own_weight(level)), c.y);
+            w = min(w, c.y);
         }
         grid_out[int2(tile.x, tile.y + level * tiles.y)] = w;
     }
@@ -207,7 +215,8 @@ void cs_smooth(uint3 id : SV_DispatchThreadID)
                 weight += n;
             }
         int3 p = int3(tile.x, tile.y + level * tiles.y, 0);
-        float w = weight > 0 ? sum / weight : own;
+        // Without highlights the other passes did not write anything.
+        float w = peak > 1 && weight > 0 ? sum / weight : own;
         float room = 1 + ((1 - knee) / (peak - knee) - 1) * w;
         grid_out[p.xy] = adapt < 1 ? lerp(grid_prev.Load(p), room, adapt) : room;
     }

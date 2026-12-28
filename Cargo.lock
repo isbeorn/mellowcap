@@ -75,8 +75,8 @@ dependencies = [
 name = "mellowcap"
 version = "0.1.0"
 dependencies = [
- "flate2",
  "png",
+ "simd-adler32",
  "windows",
  "windows-collections",
  "windows-core",

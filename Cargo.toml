@@ -12,7 +12,7 @@ windows-numerics = "0.3.1"
 windows-future = "0.3.2"
 windows-collections = "0.3.2"
 png = "0.18.1"
-flate2 = { version = "1.1.11", default-features = false, features = ["zlib-rs"] }
+simd-adler32 = "0.3.10"
 
 [dependencies.windows]
 version = "0.62.2"
@@ -39,6 +39,7 @@ features = [
   "Win32_Devices_Display",
   "Win32_Foundation",
   "Win32_Globalization",
+  "Win32_Graphics_CompositionSwapchain",
   "Win32_Graphics_Direct2D",
   "Win32_Graphics_Direct2D_Common",
   "Win32_Graphics_Direct3D",
@@ -102,7 +103,8 @@ opt-level = 1
 opt-level = 3
 
 [profile.release]
-opt-level = 3
+# Speeds up as much as 3 where it matters and is smaller.
+opt-level = 2
 lto = "fat"
 codegen-units = 1
 panic = "abort"

@@ -60,6 +60,25 @@ fn quoted(exe: &Path, args: &str) -> String {
     format!("\"{}\"{}{args}", exe.display(), if args.is_empty() { "" } else { " " })
 }
 
+/// The 256 pixel icon, a PNG file, from the resources of the exe.
+fn picture() -> Result<&'static [u8]> {
+    use windows::Win32::System::LibraryLoader::*;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let load = |name: PCWSTR, kind: PCWSTR| -> Result<&'static [u8]> {
+            let found = FindResourceW(None, name, kind);
+            if found.is_invalid() {
+                return Err(Error::from_thread());
+            }
+            let data = LockResource(LoadResource(None, found)?);
+            Ok(std::slice::from_raw_parts(data.cast(), SizeofResource(None, found) as usize))
+        };
+        let group = load(PCWSTR(1 as _), RT_GROUP_ICON)?;
+        let id = LookupIconIdFromDirectoryEx(group.as_ptr(), true, 256, 256, LR_DEFAULTCOLOR);
+        load(PCWSTR(id as usize as _), RT_ICON)
+    }
+}
+
 /// Registers the notification sender and the `mellowcap:` protocol for this executable.
 /// An installed copy keeps precedence over a portable one.
 pub fn register_identity() -> Result<()> {
@@ -68,7 +87,7 @@ pub fn register_identity() -> Result<()> {
     let installed = install_path();
     let owner = if exe != installed && installed.exists() { installed } else { exe };
     let icon = data_dir().join("icon.png");
-    let picture = include_bytes!("../assets/icon.png");
+    let picture = picture()?;
     if std::fs::read(&icon).ok().as_deref() != Some(picture) {
         std::fs::write(&icon, picture)?;
     }
@@ -153,8 +172,8 @@ pub fn uninstall() -> Result<()> {
     let folder = target.parent().unwrap();
     if target.exists() && std::fs::remove_file(&target).is_err() {
         // A running program cannot delete itself: finish once this process has exited.
-        use std::os::windows::process::CommandExt;
         let script = format!("ping -n 3 127.0.0.1 >nul & del /q \"{}\" & rd \"{}\"", target.display(), folder.display());
+        use std::os::windows::process::CommandExt;
         std::process::Command::new("cmd").raw_arg("/c").raw_arg(script).creation_flags(0x0800_0000).spawn()?;
     } else {
         // Only succeeds when nothing else is in it.
