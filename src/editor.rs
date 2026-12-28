@@ -135,6 +135,7 @@ const FOLDER: u32 = 44;
 const SETTINGS: u32 = 45;
 const GIF_HIGH: u32 = 46;
 const GIF_LOW: u32 = 47;
+const DELETE: u32 = 48;
 const OPT: u32 = 60;
 
 const BAR: f32 = 48.0;
@@ -323,7 +324,7 @@ impl Editor {
     }
 
     fn min_width(&self) -> f32 {
-        330.0 + toolbox::width(true) + 260.0
+        330.0 + toolbox::width(true) + 302.0
     }
 
     fn settings(&self) -> Settings {
@@ -448,6 +449,7 @@ impl Editor {
             SAVE => self.save(),
             COPY => self.copy(true),
             SHARE => self.share(),
+            DELETE => self.delete(),
             ZOOM_FIT => {
                 let mut st = self.st.borrow_mut();
                 st.zoom = None;
@@ -676,6 +678,31 @@ impl Editor {
         if let Err(e) = shell::share(self.hwnd(), &path, &title) {
             crate::log!("share failed: {e}");
             self.note(tr("Sharing isn't available", "Teilen ist nicht verfügbar"));
+        }
+    }
+
+    /// Moves the files of the picture to the Recycle Bin and closes the window. The clipboard
+    /// keeps the picture.
+    fn delete(&self) {
+        // A file that is written later would stay behind.
+        app::finish_saves();
+        let files = match &self.st.borrow().path {
+            Some(p) => hdr::files_of(p),
+            None => Vec::new(),
+        };
+        // Can show a message, so nothing may be borrowed.
+        match shell::recycle(self.hwnd(), &files) {
+            Ok(true) => {
+                self.hide();
+                // There is nothing left to ask about.
+                self.st.borrow_mut().reset();
+                let _ = unsafe { PostMessageW(Some(self.hwnd()), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+            }
+            Ok(false) => {}
+            Err(e) => {
+                crate::log!("delete failed: {e}");
+                self.note(tr("Couldn't delete the file", "Datei konnte nicht gelöscht werden"));
+            }
         }
     }
 
@@ -1030,6 +1057,8 @@ impl Editor {
                     self.redraw();
                 }
             }
+            // Not behind the settings, where nobody sees which picture it is.
+            VK_DELETE if ctrl && image && !self.st.borrow().settings_page => self.command(DELETE),
             VK_DELETE if image => {
                 if let Some(a) = self.st.borrow_mut().marks.as_mut() {
                     a.delete_selected();
@@ -1301,6 +1330,7 @@ impl Editor {
         }
         if st.marks.is_some() {
             right(ui, OCR, icon::OCR, Look::Subtle, tr("Copy all text", "Gesamten Text kopieren"));
+            right(ui, DELETE, icon::DELETE, Look::Subtle, tr("Delete (Ctrl + Del)", "Löschen (Strg + Entf)"));
             if st.zoom.is_some() {
                 right(ui, ZOOM_FIT, icon::ZOOM, Look::Subtle, tr("Fit to window (Ctrl + 0)", "An Fenster anpassen (Strg + 0)"));
             }

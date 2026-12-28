@@ -96,6 +96,26 @@ impl Drop for Work {
     }
 }
 
+/// Screenshots whose files are still being written.
+static SAVES: AtomicU32 = AtomicU32::new(0);
+
+/// Counts one of them as written, also after a failure.
+struct Saved;
+
+impl Drop for Saved {
+    fn drop(&mut self) {
+        SAVES.fetch_sub(1, AcqRel);
+    }
+}
+
+/// Waits until the files of all screenshots are written, but not forever.
+pub fn finish_saves() {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while SAVES.load(Acquire) > 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Runs `f` on the UI thread. Callable from any thread.
 pub fn run_on_ui(f: impl FnOnce() + Send + 'static) {
     defer(f)
@@ -522,8 +542,10 @@ impl App {
         let saved = s.auto_save_shots.then(|| settings::unique_path(&s.shots_dir(), &stem, "png"));
         let result = saved.clone();
         let work = Work::begin();
+        SAVES.fetch_add(1, AcqRel);
         std::thread::spawn(move || {
             let _work = work;
+            let _saved = Saved;
             let png = offer.compress();
             crate::trace!("compressed after {:?}", started.elapsed());
             // Without auto save the notification still needs a file for its preview.

@@ -496,6 +496,16 @@ fn saved_together(a: &Path, b: &Path) -> bool {
     a.duration_since(b).unwrap_or_else(|e| e.duration()) < Duration::from_secs(10)
 }
 
+/// The existing files of a picture that was opened from or saved to `path`.
+pub fn files_of(path: &Path) -> Vec<PathBuf> {
+    let second = sibling(path);
+    // `open` gives the name of the SDR file even if only the other one is there.
+    if !path.exists() {
+        return if second.exists() { vec![second] } else { Vec::new() };
+    }
+    if saved_together(path, &second) { vec![path.into(), second] } else { vec![path.into()] }
+}
+
 /// Opens a picture together with its HDR version, whichever of the two files is given. Also
 /// returns the path of the SDR file.
 pub fn open(gpu: &Gpu, path: &Path) -> Result<(Image, PathBuf)> {
@@ -672,8 +682,10 @@ mod tests {
             assert_eq!(got.pixel(0, 0), [1, 2, 3, 255]);
             assert_same_light(&got, &img);
         }
+        assert_eq!(files_of(&first), [first.clone(), second.clone()]);
         // Alone, the HDR file still gives a usable picture.
         std::fs::remove_file(&first).unwrap();
+        assert_eq!(files_of(&first), [second.clone()]);
         let (got, name) = open(&gpu, &second).unwrap();
         assert_eq!(name, first);
         assert_eq!((got.pixel(0, 0)[3], got.pixel(63, 0)), (255, [0, 0, 0, 0]));
@@ -697,6 +709,7 @@ mod tests {
         let old = std::time::SystemTime::now() - Duration::from_secs(60);
         std::fs::File::options().write(true).open(&second).unwrap().set_modified(old).unwrap();
         assert!(open(&gpu, &first).unwrap().0.hdr.is_none());
+        assert_eq!(files_of(&first), [first]);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

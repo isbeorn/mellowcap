@@ -311,6 +311,36 @@ pub fn open_folder(path: &Path) {
     open_with_shell(&path.to_string_lossy(), "", w!("open"));
 }
 
+/// Moves files to the Recycle Bin. Windows only asks if a drive has none. Returns false if the
+/// user says no then.
+pub fn recycle(owner: HWND, files: &[PathBuf]) -> Result<bool> {
+    if files.is_empty() {
+        return Ok(true);
+    }
+    unsafe {
+        let operation: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_ALL)?;
+        operation.SetOwnerWindow(owner)?;
+        operation.SetOperationFlags(
+            FOFX_RECYCLEONDELETE
+                | FOFX_ADDUNDORECORD
+                | FOFX_EARLYFAILURE
+                | FOF_NOCONFIRMATION
+                | FOF_WANTNUKEWARNING
+                | FOF_SILENT
+                | FOF_NOERRORUI,
+        )?;
+        for f in files {
+            let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(f.as_path()), None)?;
+            operation.DeleteItem(&item, None)?;
+        }
+        match operation.PerformOperations() {
+            Err(e) if e.code() == COPYENGINE_E_USER_CANCELLED => Ok(false),
+            Err(e) => Err(e),
+            Ok(()) => Ok(!operation.GetAnyOperationsAborted()?.as_bool()),
+        }
+    }
+}
+
 /// Runs a file dialog. Returns `None` when cancelled.
 pub enum Dialog<'a> {
     Open { filters: &'a [(&'a str, &'a str)] },
